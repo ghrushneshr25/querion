@@ -1,0 +1,51 @@
+{
+  "profiles": [
+    {
+      "name": "local_app",
+      "connection": {
+        "host": "127.0.0.1",
+        "port": 5432,
+        "database": "app",
+        "user": "dev",
+        "sslmode": "disable"
+      },
+      "credentials": {
+        "provider": "inline",
+        "password": "${LOCAL_PG_PASSWORD}"
+      },
+      "allow_writes": false,
+      "max_rows": 1000
+    },
+    {
+      "name": "stg_via_ssm",
+      "connection": {
+        "host": "127.0.0.1",
+        "database": "myapp",
+        "user": "app_readonly",
+        "sslmode": "verify-full",
+        "sslrootcert": "aws-rds"
+      },
+      "credentials": {
+        "provider": "aws_secrets_manager",
+        "profile": "staging-secrets",
+        "secret_id": "staging/rds/myapp",
+        "region": "us-east-1",
+        "password_field": "password",
+        "username_field": "username"
+      },
+      "aws": {
+        "profile": "staging-ssm",
+        "region": "ap-south-1",
+        "ssm_tunnel": {
+          "target": "i-0123456789abcdef0",
+          "document_name": "AWS-StartPortForwardingSessionToRemoteHost",
+          "parameters": {
+            "host": ["mydb.abc123.ap-south-1.rds.amazonaws.com"],
+            "portNumber": ["5432"]
+          }
+        }
+      },
+      "allow_writes": false
+    }
+  ]
+}

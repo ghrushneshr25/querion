@@ -1,0 +1,270 @@
+# querion
+
+Querion is a local PostgreSQL connection manager and [Model Context Protocol](https://modelcontextprotocol.io/) server for Cursor and other MCP hosts. It ships one binary with a TUI, a long-lived loopback HTTP daemon, and a stdio bridge. Agents explore schema and run `SELECT`/`EXPLAIN` by default, with opt-in DML per connection.
+
+## Requirements
+
+- Go 1.25+ to build
+- PostgreSQL reachable from your machine
+- An OS keychain (macOS Keychain, Windows Credential Manager, or Linux Secret Service) for daemon tokens and for optional store encryption
+- For AWS-backed profiles: [AWS CLI v2](https://docs.aws.amazon.com/cli/), [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html), and named profiles in `~/.aws/credentials` / `~/.aws/config`
+
+## Install
+
+```bash
+go install github.com/databahn/querion/cmd/querion@latest
+```
+
+Or from a clone:
+
+```bash
+go build -o bin/querion ./cmd/querion
+```
+
+The documented install path assumes the repository is `databahn/querion`.
+
+## First run
+
+```bash
+querion
+```
+
+This ensures one detached daemon is running, then opens the TUI. On a fresh machine the TUI asks for the first connection. Saving a connection applies it immediately; there is no separate refresh step. New connections are tested before they are written; uncheck **Test before save** in the form or pass `--skip-test` to the CLI to override that validation. Closing the TUI leaves the daemon and agent sessions running.
+
+`querion` starts the daemon with an ephemeral port and records it in `~/.querion/server.json`. Use `querion serve --http` for a foreground daemon; it defaults to port 7777. For a host that cannot run the bridge, `querion serve --stdio` runs the standalone stdio server against the same store.
+
+## TUI
+
+`querion` opens a full-screen terminal application. It uses the alternate screen buffer, a persistent header with daemon/store/encryption state, a connection list, a detail pane, and a contextual footer.
+
+```text
+ querion  v0.1.0                  ● daemon online · gen 3 · store ready · enc off
+──────────────────────────────────────────────────────────────────────────────
+╭ Connections 2 ──────────────╮ ╭ local  postgres  read-only ────────────────╮
+│ ▸ local                     │ │ Host         127.0.0.1:54329               │
+│   postgres · postgres       │ │ Database     postgres                      │
+│   second                    │ │ User         postgres                      │
+│   postgres · postgres       │ │ SSL mode     disable                       │
+│                             │ │ Credentials  env reference · ${PGPASSWORD} │
+╰─────────────────────────────╯ ╰────────────────────────────────────────────╯
+ ↑↓ move  enter pane  a add  e edit  d delete  t test  r refresh  x encryption
+ ? help  / filter  q quit
+```
+
+| Key | Action |
+|-----|--------|
+| `↑`/`k`, `↓`/`j` | Move selection |
+| `g` / `G` | Jump to top / bottom |
+| `enter` | Open detail in compact mode |
+| `tab` | Switch panes |
+| `/` | Filter by name, database, or host |
+| `a` | Add connection |
+| `e` | Edit selected connection |
+| `d` | Remove selected connection |
+| `t` | Test selected connection |
+| `r` | Preview and apply external store changes |
+| `x` | Encryption and token actions |
+| `?` | Keyboard shortcuts |
+| `q` / `ctrl+c` | Quit and restore the terminal |
+
+The add/edit form is keyboard-driven: `↑↓` moves between fields, `←→` changes selects and toggles, `enter` advances, `ctrl+s` saves, and `esc` cancels. Leave **Database** blank and save: querion connects through `postgres` (falling back to `template1`), lists connectable databases, and asks you to select one before writing the profile. Press `esc` while the discovery spinner is visible to cancel a slow tunnel or network attempt. Empty and narrow terminals collapse to a single-pane layout automatically.
+
+## Web UI
+
+`querion ui` starts a loopback-only web page, opens it in the browser, and keeps it running until you stop the command:
+
+```bash
+querion ui
+```
+
+The page shows connections as a card grid, with a **New connection** card in the first cell. Click a card to see its full details; **Edit connection** opens the editor drawer. It can add, edit, remove, test, and apply connections, uses the same store revision/fingerprint CAS rules, and auto-applies successful saves to the daemon. The browser never receives the admin token: the command prints a one-time login URL and exchanges it for an HttpOnly session cookie. Use `--no-open` to skip the browser launch and `--port` to choose a fixed loopback port.
+
+Keyboard: `/` focuses the filter, `a` adds, `r` refreshes, `e` edits the selected connection, arrow keys move the selection, and `esc` closes the drawer.
+
+## Connections and storage
+
+Connections live in `~/.querion/connections.json` inside a `0700` directory. The file is `0600`.
+
+By default the store is plaintext JSON so it works without a keychain dependency. **Encryption is opt-in.** Enable it from the TUI (**7) Encryption**) or with:
+
+```bash
+querion store encrypt
+querion store rekey
+querion store decrypt
+```
+
+When encryption is enabled, the whole file becomes an AES-256-GCM envelope. The 32-byte key is generated locally and stored in the OS keychain under service `querion`, account `store-key-<key_id>`; it is never written into the connection file, descriptor, JSON output, or logs. `store rekey` writes a new key under a new key ID and keeps the old key, so ciphertext backups remain readable. Losing the keychain item makes the encrypted store unrecoverable.
+
+`querion` accepts an empty connection list. A locked or corrupt store fails closed and disables writes; the TUI shows recovery instead of the create-first form.
+
+### Store commands
+
+| Command | Purpose |
+|---------|---------|
+| `querion connections list [--json]` | List connections without secrets |
+| `querion connections show <name> [--json]` | Show one connection without secrets |
+| `querion connections add ...` | Add a connection from flags or `--from-json -`; validates the draft and applies the saved store automatically, `--skip-test` skips validation |
+| `querion connections edit <name> ...` | Edit selected fields; writes use revision + fingerprint CAS |
+| `querion connections remove <name> --yes` | Remove a connection |
+| `querion connections test <name>` | Test through the daemon, or locally as a non-authoritative fallback |
+| `querion import <legacy-config> [--merge|--replace]` | Import an old `profiles` config |
+| `querion refresh [--confirm]` | Preview/apply the store to the running daemon |
+| `querion status [--json]` | Daemon version, generation, store revision, encryption state, reload error |
+| `querion endpoint [--json]` | Print the MCP endpoint |
+| `querion ui [--port 0] [--no-open]` | Open the local web UI for add/edit/remove/test/apply |
+| `querion token rotate` | Rotate both daemon tokens in one keychain item |
+| `querion stop` | Stop the daemon through the authenticated control API |
+
+Writes never use last-write-wins. Every save carries the store revision and a per-connection fingerprint. A conflict keeps the draft, reports a field-level diff with secrets redacted, and offers merge, keep mine, take theirs, save as a copy, or cancel. The TUI implements those choices; scripted commands return the conflict.
+
+### Connection fields
+
+```json
+{
+  "name": "local_app",
+  "connection": {
+    "engine": "postgres",
+    "host": "127.0.0.1",
+    "port": 5432,
+    "database": "app",
+    "user": "dev",
+    "sslmode": "disable"
+  },
+  "credentials": {
+    "provider": "inline",
+    "password": "${LOCAL_PG_PASSWORD}"
+  },
+  "allow_writes": false,
+  "max_rows": 1000
+}
+```
+
+On disk the store wraps connections in a versioned payload (`{"version":2,"connections":[...]}`). Each connection carries an immutable `id` that survives renames. Legacy config files use a `profiles` root and are handled only by `querion import`.
+
+- `credentials.provider` is `inline` (`${ENV}` references preferred) or `aws_secrets_manager`.
+- `aws` is optional: `profile`, `region`, and `ssm_tunnel` for port forwarding.
+- `allow_insecure_tunnel_tls` defaults to false. A tunneled profile whose `sslmode` is not `verify-ca` or `verify-full` must set it explicitly.
+- `max_rows` is a row cap. Read results also stop before a 12 MiB serialized-byte budget and set `truncated`.
+- When exactly one profile is configured, tools may omit `profile`.
+
+## Logs and error details
+
+The CLI, TUI, and daemon append structured diagnostics to:
+
+```text
+~/.querion/querion.log       0600
+```
+
+In the TUI, errors open a full-screen pop-up automatically with the complete error. Close it with the **✕** button, `esc`, or by pressing **`!`** on the main screen to re-open the last error. The pop-up scrolls and shows the log path. Common entries include:
+
+- connection tests and the full database/credential error
+- database discovery failures
+- refresh preview/apply failures
+- save conflicts and validation errors
+- encryption and token-rotation failures
+- daemon startup and store-load failures
+
+For live diagnostics:
+
+```bash
+tail -f ~/.querion/querion.log
+```
+
+The detached daemon’s stdout/stderr also goes to `~/.querion/server.log`.
+
+SSM tunnel startup waits 60 seconds for the local forward to accept connections. If the `session-manager-plugin` exits early, querion reports its output immediately instead of waiting for the timeout. To extend the wait, set `QUERION_SSM_READY_TIMEOUT` (for example `90s`) in the daemon’s environment, then restart the daemon.
+
+
+### TLS and certificate authentication
+
+| Setting | When to use it |
+|---------|----------------|
+| `verify-full` | **Best default.** Verifies the CA **and** the certificate hostname. Through an SSM tunnel, querion uses the tunnel's remote `host` parameter as the TLS server name, not `127.0.0.1`. |
+| `verify-ca` | Verifies the CA but not the hostname. Use only when the certificate hostname cannot match, such as a tunnel whose remote host is not present in the certificate. |
+| `require` | Encrypts traffic but does **not** verify the server certificate. Not suitable for production. |
+| `allow` / `prefer` | Opportunistic encryption; do not use for certificate authentication. |
+| `disable` | No TLS. Local development only. |
+
+`sslmode` defaults to `verify-full`, so a connection verifies both the certificate chain and the hostname unless you explicitly override it. For AWS RDS and Aurora, choose **AWS RDS (embedded)** in the TUI or set `sslrootcert` to `aws-rds`; the RDS global bundle is built into the binary and no certificate file is needed. Use `system` (or leave it empty) for providers whose certificates chain to public roots, and a PEM path for a private or per-instance CA such as GCP Cloud SQL's server CA. Set `sslmode` to `require` (encrypted, no verification) or `disable` (no TLS) only when you intentionally want to skip validation. For mutual TLS, also set **Client cert** (`sslcert`) and **Client key** (`sslkey`).
+
+A tunneled profile with `allow`, `prefer`, `require`, or `disable` must explicitly enable **Insecure tunnel TLS**. Prefer `verify-full`; use `verify-ca` only when hostname verification is impossible.
+
+## Cursor wiring
+
+The supported path is the stdio bridge. Merge [`examples/cursor-mcp.json`](examples/cursor-mcp.json) into your MCP settings:
+
+```json
+{
+  "mcpServers": {
+    "querion": {
+      "command": "querion",
+      "args": ["connect"]
+    }
+  }
+}
+```
+
+`querion connect` finds or starts the daemon, verifies the daemon nonce, reads only the MCP token from the keychain, mirrors the tool list over stdio, and forwards calls. On a backend loss it returns a definitive error for the in-flight call and reconnects for subsequent calls; writes are never replayed.
+
+For a direct HTTP host, use `querion endpoint --json` for the URL and fetch the MCP token from the keychain item `querion` / `tokens` yourself. Querion does not print tokens. The daemon binds loopback only and checks the exact `Host` and port.
+
+## MCP tools
+
+| Tool | Description |
+|------|-------------|
+| `list_schemas` | Schemas visible to the role |
+| `list_tables` | Tables in a schema (`schema` defaults to `public`) |
+| `describe_table` | Columns, types, nullability, primary key |
+| `execute_read_query` | Single `SELECT` / `EXPLAIN` |
+| `execute_write_query` | `INSERT` / `UPDATE` / `DELETE` when `allow_writes` is true |
+| `list_profiles` | IDs, names, engine, database, write policy, row cap, generation; never secrets |
+
+DDL is always rejected. Multi-statement SQL is rejected. Unknown-profile errors list the available names.
+
+## Refresh behavior
+
+Saving a connection in the TUI or CLI writes the store and immediately applies the saved revision to the daemon. A successful save therefore increments the generation without a separate refresh step. If the apply fails, the TUI reports it and leaves the change marked as unapplied so `r` can retry; the CLI returns an error saying the save succeeded but the daemon was not updated.
+
+The two-phase preview/apply path remains for external edits and manual recovery:
+
+1. Preview decrypts and validates the whole store, then returns the revision, content hash, and per-profile diff. Nothing is swapped.
+2. Apply requires both the preview revision and content hash. A stale value returns a conflict and keeps the last good generation.
+
+Profiles carry an immutable `id`; `name` is a unique mutable label. Renaming a profile does not change its identity, and the TUI keeps its selection on the same connection when another TUI renames it. Unchanged profiles keep their live sessions and resolved credentials; restart the daemon or change the profile to re-resolve `${ENV}` or Secrets Manager.
+
+The daemon holds a read lock from connect through row consumption, so a long query blocks reload rather than mixing snapshots. Changed or removed runtimes are closed after the swap; pools close before tunnels. The store schema is version 2; a version 1 store is rejected and must be recreated.
+
+## Tests
+
+```bash
+go test ./...
+go test -race ./...
+```
+
+Integration tests (Postgres required):
+
+```bash
+docker compose -f docker-compose.test.yml up -d
+export TEST_PG_INTEGRATION=1
+export TEST_PG_HOST=127.0.0.1
+export TEST_PG_PORT=54329
+export TEST_PG_USER=postgres
+export TEST_PG_PASSWORD=postgres
+export TEST_PG_DATABASE=postgres
+go test -tags=integration ./...
+```
+
+## Security notes
+
+- Tokens live in one keychain item (`querion` / `tokens`) and are never written to a token file. The daemon descriptor carries only the token generation.
+- The default store is plaintext at `0600`. Enable encryption when the file may be backed up, synced, or read by another OS user. Encryption protects the file at rest; it does not stop malware running as you, which can ask the keychain or the daemon.
+- Inline plaintext passwords require an explicit per-entry confirmation. Prefer `${ENV}` or Secrets Manager references.
+- MCP transcripts may contain query results; treat dev databases accordingly.
+
+## Architecture and extending
+
+Querion composes three independent axes: **driver**, **authentication strategy**, and **transport**, with TLS as a driver input. The manager opens a transport, authenticates, then calls the driver; it does not contain per-cloud connection logic.
+
+See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the contracts and composition matrix. Engines, authentication plugins, and transports register via `internal/registry` and are wired in `internal/builtin/builtin.go`. See **[docs/EXTENDING.md](docs/EXTENDING.md)** for plugin examples.
+
+For the product direction — hosted MCP gateway, SSO caller identity, and the database control plane — see **[docs/PRODUCT.md](docs/PRODUCT.md)** and the proposals under **[docs/proposals](docs/proposals/README.md)**.
