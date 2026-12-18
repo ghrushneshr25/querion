@@ -27,7 +27,7 @@ func TestConnectionsAddListEdit(t *testing.T) {
 	if _, err := runCLI(t, "connections", "add", "--name", "local", "--database", "one", "--host", "127.0.0.1", "--password-env", "PGPASS", "--skip-test"); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(home, ".querion", "connections.json")
+	path := filepath.Join(home, ".querion", "connections.db")
 	fi, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
@@ -74,7 +74,7 @@ func TestConnectionsAddValidatesByDefault(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected the draft validation to fail")
 	}
-	if _, statErr := os.Stat(filepath.Join(home, ".querion", "connections.json")); statErr == nil {
+	if _, statErr := os.Stat(filepath.Join(home, ".querion", "connections.db")); statErr == nil {
 		t.Fatal("invalid connection was saved despite default validation")
 	}
 }

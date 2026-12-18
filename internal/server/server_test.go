@@ -32,7 +32,7 @@ func TestDaemonHTTP(t *testing.T) {
 	t.Setenv("TEST_PG_PASSWORD", "test")
 	home := t.TempDir()
 	keys := &store.MemoryKeyProvider{Keys: map[string][]byte{}}
-	st := store.New(home+"/.querion/connections.json", keys)
+	st := store.New(home+"/.querion/connections.db", keys)
 	if _, err := st.Save(store.Update{Mutate: func(c *config.Config) error {
 		c.Profiles = []config.Profile{{
 			Name: "local",
@@ -162,7 +162,7 @@ func startTestDaemon(t *testing.T, st *store.Store, tk tokens.Set) (*Daemon, *co
 
 func TestHostAndTokenBoundaries(t *testing.T) {
 	home := t.TempDir()
-	st := store.New(home+"/.querion/connections.json", &store.MemoryKeyProvider{Keys: map[string][]byte{}})
+	st := store.New(home+"/.querion/connections.db", &store.MemoryKeyProvider{Keys: map[string][]byte{}})
 	if _, err := st.Save(store.Update{Mutate: func(c *config.Config) error {
 		c.Profiles = []config.Profile{testProfile("local")}
 		return nil
@@ -218,7 +218,7 @@ func TestHostAndTokenBoundaries(t *testing.T) {
 
 func TestReloadPreviewApplyAndStale(t *testing.T) {
 	home := t.TempDir()
-	st := store.New(home+"/.querion/connections.json", &store.MemoryKeyProvider{Keys: map[string][]byte{}})
+	st := store.New(home+"/.querion/connections.db", &store.MemoryKeyProvider{Keys: map[string][]byte{}})
 	if _, err := st.Save(store.Update{Mutate: func(c *config.Config) error {
 		c.Profiles = []config.Profile{testProfile("local")}
 		return nil
@@ -287,7 +287,7 @@ func TestReloadPreviewApplyAndStale(t *testing.T) {
 
 func TestDraftTestDoesNotChangeGeneration(t *testing.T) {
 	home := t.TempDir()
-	st := store.New(home+"/.querion/connections.json", &store.MemoryKeyProvider{Keys: map[string][]byte{}})
+	st := store.New(home+"/.querion/connections.db", &store.MemoryKeyProvider{Keys: map[string][]byte{}})
 	if _, err := st.Save(store.Update{Mutate: func(c *config.Config) error {
 		c.Profiles = []config.Profile{testProfile("local")}
 		return nil
@@ -326,10 +326,10 @@ func TestCorruptStoreStartsFailClosed(t *testing.T) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(dir+"/connections.json", []byte("{not json"), 0600); err != nil {
+	if err := os.WriteFile(dir+"/connections.db", []byte("{not json"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	st := store.New(dir+"/connections.json", &store.MemoryKeyProvider{Keys: map[string][]byte{}})
+	st := store.New(dir+"/connections.db", &store.MemoryKeyProvider{Keys: map[string][]byte{}})
 	tk := tokens.Set{Generation: "gen", MCP: "mcp-token", Admin: "admin-token"}
 	d, cl := startTestDaemon(t, st, tk)
 	stt, err := cl.Status(context.Background())
