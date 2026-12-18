@@ -84,7 +84,7 @@ func New(opts Options) (*Daemon, error) {
 		}
 	}()
 	if opts.Store == nil {
-		opts.Store = store.New(filepath.Join(qdir, "connections.json"), store.KeychainProvider{})
+		opts.Store = store.New(filepath.Join(qdir, "connections.db"), store.KeychainProvider{})
 	}
 	if opts.Version == "" {
 		opts.Version = version.Version

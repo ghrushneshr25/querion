@@ -64,7 +64,7 @@ func (f *fakeBackend) Shutdown(context.Context) error { return nil }
 func newTestModel(t *testing.T, n int) (*Model, *store.Store, *fakeBackend) {
 	t.Helper()
 	dir := t.TempDir()
-	st := store.New(dir+"/connections.json", &store.MemoryKeyProvider{Keys: map[string][]byte{}})
+	st := store.New(dir+"/connections.db", &store.MemoryKeyProvider{Keys: map[string][]byte{}})
 	if _, err := st.Save(store.Update{Mutate: func(c *config.Config) error {
 		for i := 0; i < n; i++ {
 			c.Profiles = append(c.Profiles, config.Profile{

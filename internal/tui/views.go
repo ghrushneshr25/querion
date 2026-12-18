@@ -414,7 +414,7 @@ func (m *Model) recoveryView(height int) string {
 		styleMuted.Render("Writes are disabled. The daemon never falls back to plaintext.") + "\n" +
 		styleMuted.Render("Recovery:") + "\n" +
 		styleMuted.Render("  1. Unlock the OS keychain or restore the missing key.") + "\n" +
-		styleMuted.Render("  2. Restore ~/.querion/connections.json from a backup.") + "\n\n" +
+		styleMuted.Render("  2. Restore ~/.querion/connections.db from a backup.") + "\n\n" +
 		styleMuted.Render("Press q to quit.")
 	body := center(innerW, innerH, text)
 	return panelStyle(m.width, height, false).Render(body)

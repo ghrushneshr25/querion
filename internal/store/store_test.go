@@ -1,6 +1,7 @@
 package store
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -15,7 +16,7 @@ func testStore(t *testing.T) (*Store, *MemoryKeyProvider) {
 	t.Helper()
 	dir := t.TempDir()
 	keys := &MemoryKeyProvider{Keys: map[string][]byte{}}
-	return New(filepath.Join(dir, ".querion", "connections.json"), keys), keys
+	return New(filepath.Join(dir, ".querion", "connections.db"), keys), keys
 }
 
 func profile(name string) config.Profile {
@@ -178,12 +179,129 @@ func TestStoreRejectsV1Payload(t *testing.T) {
 	if _, err := s.Save(Update{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(s.Path(), []byte(`{"version":1,"connections":[]}`), 0600); err != nil {
+	db, err := openSQLite(s.Path())
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, err := s.Load()
+	if _, err := db.Exec(`UPDATE meta SET value = '1' WHERE key = 'schema_version'`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	_, err = s.Load()
 	if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "unsupported payload version 1") {
 		t.Fatalf("v1 store was not rejected: %v", err)
+	}
+}
+
+func TestMigrateLegacyJSON(t *testing.T) {
+	dir := t.TempDir()
+	qdir := filepath.Join(dir, ".querion")
+	if err := os.MkdirAll(qdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"version":2,"connections":[{"name":"local","connection":{"host":"127.0.0.1","port":5432,"database":"db","user":"u","sslmode":"disable"},"credentials":{"provider":"inline","password":"${TEST_PG_PASSWORD}"},"allow_writes":false,"max_rows":10}]}`
+	legacy := filepath.Join(qdir, "connections.json")
+	if err := os.WriteFile(legacy, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	keys := &MemoryKeyProvider{Keys: map[string][]byte{}}
+	s := New(filepath.Join(qdir, "connections.db"), keys)
+	snap, err := s.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.State != "ready" || len(snap.Config.Profiles) != 1 || snap.Config.Profiles[0].Name != "local" {
+		t.Fatalf("migrated snapshot: %+v", snap)
+	}
+	if snap.Config.Profiles[0].ID == "" {
+		t.Fatal("migration did not assign a profile id")
+	}
+	if _, err := os.Stat(s.Path()); err != nil {
+		t.Fatalf("sqlite store was not created: %v", err)
+	}
+	if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("legacy json was not moved aside: %v", err)
+	}
+	backups, err := filepath.Glob(legacy + ".bak.*")
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("expected one legacy backup, got %v (%v)", backups, err)
+	}
+	if _, err := s.Save(Update{ExpectedRevision: snap.Revision, Mutate: func(c *config.Config) error {
+		c.Profiles[0].Connection.Database = "two"
+		return nil
+	}}); err != nil {
+		t.Fatalf("save after migration: %v", err)
+	}
+}
+
+func TestMigrateLegacyEncryptedJSON(t *testing.T) {
+	dir := t.TempDir()
+	qdir := filepath.Join(dir, ".querion")
+	if err := os.MkdirAll(qdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"version":2,"connections":[{"name":"local","connection":{"host":"127.0.0.1","port":5432,"database":"db","user":"u","sslmode":"disable"},"credentials":{"provider":"inline","password":"${TEST_PG_PASSWORD}"},"allow_writes":false,"max_rows":10}]}`
+	keyID, err := newKeyID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := newKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := &MemoryKeyProvider{Keys: map[string][]byte{keyID: key}}
+	env, err := encrypt(keyID, key, []byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.MarshalIndent(env, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(qdir, "connections.json")
+	if err := os.WriteFile(legacy, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := New(filepath.Join(qdir, "connections.db"), keys)
+	snap, err := s.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.Encrypted || snap.KeyID != keyID || len(snap.Config.Profiles) != 1 {
+		t.Fatalf("encrypted migration snapshot: %+v", snap)
+	}
+	dbRaw, err := os.ReadFile(s.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(dbRaw), `"local"`) || strings.Contains(string(dbRaw), "127.0.0.1") || strings.Contains(string(dbRaw), "TEST_PG_PASSWORD") {
+		t.Fatalf("encrypted migration leaked plaintext into the database: %s", dbRaw)
+	}
+	plain, err := s.DisableEncryption()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain.Encrypted || plain.Config.Profiles[0].Name != "local" {
+		t.Fatalf("after decrypt: %+v", plain)
+	}
+}
+
+func TestMigrateLegacyV1Rejected(t *testing.T) {
+	dir := t.TempDir()
+	qdir := filepath.Join(dir, ".querion")
+	if err := os.MkdirAll(qdir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(qdir, "connections.json"), []byte(`{"version":1,"connections":[]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := New(filepath.Join(qdir, "connections.db"), &MemoryKeyProvider{Keys: map[string][]byte{}})
+	_, err := s.Load()
+	if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "unsupported payload version 1") {
+		t.Fatalf("v1 legacy store was not rejected: %v", err)
+	}
+	if _, err := os.Stat(s.Path()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed migration left a database behind: %v", err)
 	}
 }
 
@@ -395,7 +513,7 @@ func TestRekeyRetiresOldKeyWithoutDeletingIt(t *testing.T) {
 	if _, ok := keys.Keys[oldKeyID]; !ok {
 		t.Fatal("old key was deleted; ciphertext backups would be unreadable")
 	}
-	backupPath := filepath.Join(t.TempDir(), "connections.json")
+	backupPath := filepath.Join(t.TempDir(), "connections.db")
 	if err := os.WriteFile(backupPath, oldRaw, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -438,5 +556,104 @@ func TestPlaintextRekeyRefuses(t *testing.T) {
 	}
 	if _, err := s.Rekey(); err == nil {
 		t.Fatal("expected rekey to refuse a plaintext store")
+	}
+}
+
+func TestEncryptedSaveStaysEncrypted(t *testing.T) {
+	s, _ := testStore(t)
+	snap, err := s.Save(Update{Mutate: func(c *config.Config) error {
+		c.Profiles = append(c.Profiles, profile("local"))
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := s.EnableEncryption()
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated, err := s.Save(Update{ExpectedRevision: enc.Revision, Mutate: func(c *config.Config) error {
+		c.Profiles[0].Name = "renamed"
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.Revision == snap.Revision || updated.Revision == enc.Revision {
+		t.Fatal("expected a new revision after an encrypted save")
+	}
+	raw, err := os.ReadFile(s.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"renamed"`) || strings.Contains(string(raw), "127.0.0.1") {
+		t.Fatalf("encrypted save leaked plaintext: %s", raw)
+	}
+	loaded, err := s.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.Encrypted || loaded.Config.Profiles[0].Name != "renamed" {
+		t.Fatalf("got %+v", loaded)
+	}
+}
+
+func TestFailedFirstSaveLeavesNoStore(t *testing.T) {
+	s, _ := testStore(t)
+	_, err := s.Save(Update{Mutate: func(*config.Config) error { return errors.New("boom") }})
+	if err == nil {
+		t.Fatal("expected the mutation to fail")
+	}
+	if _, statErr := os.Stat(s.Path()); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("failed first save left a store behind: %v", statErr)
+	}
+	snap, err := s.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.State != "absent" {
+		t.Fatalf("state %q after failed first save", snap.State)
+	}
+}
+
+func TestImportReplaceBacksUpDatabase(t *testing.T) {
+	s, keys := testStore(t)
+	if _, err := s.Save(Update{Mutate: func(c *config.Config) error {
+		c.Profiles = append(c.Profiles, profile("local"))
+		return nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	legacy := filepath.Join(dir, "old.json")
+	body := `{"profiles":[{"name":"second","connection":{"host":"127.0.0.1","port":5432,"database":"db","user":"u","sslmode":"disable"},"credentials":{"provider":"inline","password":"${TEST_PG_PASSWORD}"}}]}`
+	if err := os.WriteFile(legacy, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := s.Import(legacy, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Config.Profiles) != 1 || snap.Config.Profiles[0].Name != "second" {
+		t.Fatalf("got %+v", snap.Config.Profiles)
+	}
+	backups, err := filepath.Glob(s.Path() + ".bak.*")
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("expected one database backup, got %v (%v)", backups, err)
+	}
+	fi, err := os.Stat(backups[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0600 {
+		t.Fatalf("backup mode %o", fi.Mode().Perm())
+	}
+	backup := New(backups[0], keys)
+	old, err := backup.Load()
+	if err != nil {
+		t.Fatalf("backup is not readable: %v", err)
+	}
+	if len(old.Config.Profiles) != 1 || old.Config.Profiles[0].Name != "local" {
+		t.Fatalf("backup profiles: %+v", old.Config.Profiles)
 	}
 }

@@ -1,8 +1,7 @@
 package store
 
 import (
-	"bytes"
-	"encoding/base64"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,15 +12,15 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/databahn/querion/internal/config"
 )
 
 const (
-	// SchemaVersion is the version of the decrypted connections payload.
+	// SchemaVersion is the version of the connections payload stored in the
+	// SQLite profiles table.
 	SchemaVersion = 2
-	// MaxFileBytes is a defensive cap for the encrypted file.
+	// MaxFileBytes is a defensive cap for a legacy JSON store being migrated.
 	MaxFileBytes = 16 << 20
 )
 
@@ -76,7 +75,7 @@ type Update struct {
 	Force            bool
 }
 
-// Store is the encrypted connections store.
+// Store is the SQLite-backed connections store.
 type Store struct {
 	path string
 	keys KeyProvider
@@ -87,130 +86,98 @@ func New(path string, keys KeyProvider) *Store {
 	return &Store{path: path, keys: keys}
 }
 
-// DefaultPath returns ~/.querion/connections.json.
+// DefaultPath returns ~/.querion/connections.db.
 func DefaultPath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".querion", "connections.json"), nil
+	return filepath.Join(home, ".querion", "connections.db"), nil
 }
 
 func (s *Store) Path() string { return s.path }
 
 // Load reads, decrypts, normalizes, and validates the store.
 func (s *Store) Load() (*Snapshot, error) {
+	ctx := context.Background()
 	if err := securePath(s.path); err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(s.path)
-	if errors.Is(err, os.ErrNotExist) {
-		return &Snapshot{Config: &config.Config{}, State: "absent"}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if len(data) > MaxFileBytes {
-		return nil, fmt.Errorf("%w: store exceeds %d bytes", ErrCorrupt, MaxFileBytes)
-	}
-	var probe struct {
-		Encryption json.RawMessage `json:"encryption"`
-	}
-	if json.Unmarshal(data, &probe) == nil && len(probe.Encryption) > 0 && string(probe.Encryption) != "null" {
-		return s.openEncrypted(data)
-	}
-	return s.openPlain(data)
-}
-
-func (s *Store) openPlain(data []byte) (*Snapshot, error) {
-	var p payload
-	if err := json.Unmarshal(data, &p); err != nil {
-		return nil, fmt.Errorf("%w: parse store: %v", ErrCorrupt, err)
-	}
-	return snapshotFromPayload(&p, hashBytes(data), false, "")
-}
-
-func (s *Store) openEncrypted(data []byte) (*Snapshot, error) {
-	env, err := decodeEnvelope(data)
-	if err != nil {
-		return nil, err
-	}
-	key, err := s.keys.Get(env.Encryption.KeyID)
-	if err != nil {
-		return nil, err
-	}
-	nonce, err := base64.RawStdEncoding.DecodeString(env.Encryption.Nonce)
-	if err != nil {
-		return nil, fmt.Errorf("%w: nonce: %v", ErrCorrupt, err)
-	}
-	ciphertext, err := base64.RawStdEncoding.DecodeString(env.Encryption.Ciphertext)
-	if err != nil {
-		return nil, fmt.Errorf("%w: ciphertext: %v", ErrCorrupt, err)
-	}
-	plaintext, err := decrypt(key, nonce, ciphertext, env.Encryption.KeyID)
-	if err != nil {
-		return nil, fmt.Errorf("%w: decrypt: %v", ErrCorrupt, err)
-	}
-	var p payload
-	if err := json.Unmarshal(plaintext, &p); err != nil {
-		return nil, fmt.Errorf("%w: payload: %v", ErrCorrupt, err)
-	}
-	return snapshotFromPayload(&p, hashBytes(data), true, env.Encryption.KeyID)
-}
-
-func snapshotFromPayload(p *payload, revision string, encrypted bool, keyID string) (*Snapshot, error) {
-	if p.Version != SchemaVersion {
-		return nil, fmt.Errorf("%w: unsupported payload version %d", ErrCorrupt, p.Version)
-	}
-	cfg := &config.Config{}
-	for _, raw := range p.Connections {
-		var profile config.Profile
-		if err := json.Unmarshal(raw, &profile); err != nil {
-			return nil, fmt.Errorf("%w: connection: %v", ErrCorrupt, err)
+	_, statErr := os.Lstat(s.path)
+	if errors.Is(statErr, os.ErrNotExist) {
+		if err := s.migrateLegacyIfNeeded(ctx); err != nil {
+			return nil, err
 		}
-		cfg.Profiles = append(cfg.Profiles, profile)
+		if _, statErr = os.Lstat(s.path); errors.Is(statErr, os.ErrNotExist) {
+			return &Snapshot{Config: &config.Config{}, State: "absent"}, nil
+		} else if statErr != nil {
+			return nil, statErr
+		}
+	} else if statErr != nil {
+		return nil, statErr
 	}
-	cfg.Normalize()
-	if err := cfg.ValidateAllowEmpty(); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrCorrupt, err)
-	}
-	canonical, err := canonicalConfig(cfg)
+	db, err := openSQLite(s.path)
 	if err != nil {
 		return nil, err
 	}
-	state := "ready"
-	if len(cfg.Profiles) == 0 {
-		state = "empty"
+	defer func() { _ = db.Close() }()
+	snap, err := s.readSnapshot(ctx, db)
+	if err != nil {
+		return nil, err
 	}
-	return &Snapshot{
-		Config:      cfg,
-		Revision:    revision,
-		ContentHash: hashBytes(canonical),
-		State:       state,
-		Encrypted:   encrypted,
-		KeyID:       keyID,
-	}, nil
+	_ = secureSidecars(s.path)
+	return snap, nil
 }
 
-// Save applies a compare-and-swap mutation under a sidecar lock.
+// Save applies a compare-and-swap mutation inside a SQLite write transaction.
 func (s *Store) Save(u Update) (*Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ctx := context.Background()
 	if err := ensureDir(filepath.Dir(s.path)); err != nil {
 		return nil, err
 	}
-	lock, err := newFileLock(s.path + ".lock")
-	if err != nil {
+	if err := securePath(s.path); err != nil {
 		return nil, err
 	}
-	if err := lock.Lock(); err != nil {
+	if err := s.migrateLegacyIfNeeded(ctx); err != nil {
 		return nil, err
 	}
-	defer func() { _ = lock.Unlock() }()
 
-	current, err := s.Load()
+	_, statErr := os.Lstat(s.path)
+	created := errors.Is(statErr, os.ErrNotExist)
+	if statErr != nil && !created {
+		return nil, statErr
+	}
+	db, err := openSQLite(s.path)
 	if err != nil {
 		return nil, err
+	}
+	committed := false
+	defer func() {
+		_ = db.Close()
+		if created && !committed {
+			removeSQLiteFiles(s.path)
+		}
+	}()
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, classifyDBErr(err, "begin save")
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var current *Snapshot
+	if created {
+		if err := createSchemaTx(ctx, tx); err != nil {
+			return nil, err
+		}
+		current = &Snapshot{Config: &config.Config{}, State: "absent"}
+	} else {
+		current, err = s.readSnapshot(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if !u.Force && u.ExpectedRevision != "" && current.State != "absent" && u.ExpectedRevision != current.Revision {
 		return nil, s.conflict(current, u)
@@ -242,57 +209,80 @@ func (s *Store) Save(u Update) (*Snapshot, error) {
 	if err := cfg.ValidateAllowEmpty(); err != nil {
 		return nil, err
 	}
-	canonical, err := canonicalConfig(cfg)
-	if err != nil {
+
+	var keyID string
+	var key []byte
+	if current.Encrypted {
+		keyID = current.KeyID
+		key, err = s.keys.Get(keyID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := writeStoreTx(ctx, tx, cfg, current.Encrypted, keyID, key); err != nil {
 		return nil, err
 	}
-	data := canonical
-	if current.Encrypted {
-		raw, err := os.ReadFile(s.path)
-		if err != nil {
-			return nil, err
-		}
-		env, err := decodeEnvelope(raw)
-		if err != nil {
-			return nil, err
-		}
-		key, err := s.keys.Get(env.Encryption.KeyID)
-		if err != nil {
-			return nil, err
-		}
-		enc, err := encrypt(env.Encryption.KeyID, key, canonical)
-		if err != nil {
-			return nil, err
-		}
-		data, err = json.MarshalIndent(enc, "", "  ")
-		if err != nil {
-			return nil, err
-		}
+	if err := tx.Commit(); err != nil {
+		return nil, classifyDBErr(err, "commit save")
 	}
-	if err := atomicWrite(s.path, data); err != nil {
+	committed = true
+	_ = secureSidecars(s.path)
+	_ = db.Close()
+	if err := securePath(s.path); err != nil {
 		return nil, err
 	}
 	return s.Load()
 }
 
-// EnableEncryption converts a plaintext store into an encrypted one.
+// EnableEncryption rewrites the store with AES-256-GCM encrypted profile payloads.
 func (s *Store) EnableEncryption() (*Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ctx := context.Background()
 	if err := ensureDir(filepath.Dir(s.path)); err != nil {
 		return nil, err
 	}
-	lock, err := newFileLock(s.path + ".lock")
+	if err := securePath(s.path); err != nil {
+		return nil, err
+	}
+	if err := s.migrateLegacyIfNeeded(ctx); err != nil {
+		return nil, err
+	}
+
+	_, statErr := os.Lstat(s.path)
+	created := errors.Is(statErr, os.ErrNotExist)
+	if statErr != nil && !created {
+		return nil, statErr
+	}
+	db, err := openSQLite(s.path)
 	if err != nil {
 		return nil, err
 	}
-	if err := lock.Lock(); err != nil {
-		return nil, err
-	}
-	defer func() { _ = lock.Unlock() }()
-	current, err := s.Load()
+	committed := false
+	defer func() {
+		_ = db.Close()
+		if created && !committed {
+			removeSQLiteFiles(s.path)
+		}
+	}()
+
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, classifyDBErr(err, "begin encrypt")
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var current *Snapshot
+	if created {
+		if err := createSchemaTx(ctx, tx); err != nil {
+			return nil, err
+		}
+		current = &Snapshot{Config: &config.Config{}, State: "absent"}
+	} else {
+		current, err = s.readSnapshot(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if current.Encrypted {
 		return current, nil
@@ -308,22 +298,17 @@ func (s *Store) EnableEncryption() (*Snapshot, error) {
 	if err := s.keys.Set(keyID, key); err != nil {
 		return nil, err
 	}
-	if err := ensureProfileIDs(current.Config); err != nil {
+	if err := writeStoreTx(ctx, tx, current.Config, true, keyID, key); err != nil {
 		return nil, err
 	}
-	canonical, err := canonicalConfig(current.Config)
-	if err != nil {
-		return nil, err
+	if err := tx.Commit(); err != nil {
+		return nil, classifyDBErr(err, "commit encrypt")
 	}
-	env, err := encrypt(keyID, key, canonical)
-	if err != nil {
-		return nil, err
-	}
-	data, err := json.MarshalIndent(env, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	if err := atomicWrite(s.path, data); err != nil {
+	committed = true
+	_ = vacuumDB(ctx, db)
+	_ = secureSidecars(s.path)
+	_ = db.Close()
+	if err := securePath(s.path); err != nil {
 		return nil, err
 	}
 	return s.Load()
@@ -333,17 +318,16 @@ func (s *Store) EnableEncryption() (*Snapshot, error) {
 func (s *Store) DisableEncryption() (*Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ctx := context.Background()
 	if err := ensureDir(filepath.Dir(s.path)); err != nil {
 		return nil, err
 	}
-	lock, err := newFileLock(s.path + ".lock")
-	if err != nil {
+	if err := securePath(s.path); err != nil {
 		return nil, err
 	}
-	if err := lock.Lock(); err != nil {
+	if err := s.migrateLegacyIfNeeded(ctx); err != nil {
 		return nil, err
 	}
-	defer func() { _ = lock.Unlock() }()
 	current, err := s.Load()
 	if err != nil {
 		return nil, err
@@ -351,14 +335,33 @@ func (s *Store) DisableEncryption() (*Snapshot, error) {
 	if !current.Encrypted {
 		return current, nil
 	}
-	if err := ensureProfileIDs(current.Config); err != nil {
-		return nil, err
-	}
-	canonical, err := canonicalConfig(current.Config)
+	db, err := openSQLite(s.path)
 	if err != nil {
 		return nil, err
 	}
-	if err := atomicWrite(s.path, canonical); err != nil {
+	defer func() { _ = db.Close() }()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, classifyDBErr(err, "begin decrypt")
+	}
+	defer func() { _ = tx.Rollback() }()
+	cur, err := s.readSnapshot(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	if !cur.Encrypted {
+		return cur, nil
+	}
+	if err := writeStoreTx(ctx, tx, cur.Config, false, "", nil); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, classifyDBErr(err, "commit decrypt")
+	}
+	_ = vacuumDB(ctx, db)
+	_ = secureSidecars(s.path)
+	_ = db.Close()
+	if err := securePath(s.path); err != nil {
 		return nil, err
 	}
 	return s.Load()
@@ -416,12 +419,8 @@ func (s *Store) Import(path string, merge, replace bool) (*Snapshot, error) {
 		return nil, err
 	}
 	if replace && current.State == "ready" {
-		if data, err := os.ReadFile(s.path); err == nil {
-			backup := fmt.Sprintf("%s.bak.%s", s.path, time.Now().UTC().Format("20060102T150405"))
-			if err := os.WriteFile(backup, data, 0600); err != nil {
-				return nil, err
-			}
-			_ = os.Chmod(backup, 0600)
+		if err := s.backupStore(); err != nil {
+			return nil, err
 		}
 	}
 	return s.Save(Update{Force: true, Mutate: func(dst *config.Config) error {
@@ -430,21 +429,21 @@ func (s *Store) Import(path string, merge, replace bool) (*Snapshot, error) {
 	}})
 }
 
-// Rekey writes a new key and envelope, then keeps the old key for backups.
+// Rekey writes a new key and re-encrypts the profiles, then keeps the old key
+// for backups.
 func (s *Store) Rekey() (*Snapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ctx := context.Background()
 	if err := ensureDir(filepath.Dir(s.path)); err != nil {
 		return nil, err
 	}
-	lock, err := newFileLock(s.path + ".lock")
-	if err != nil {
+	if err := securePath(s.path); err != nil {
 		return nil, err
 	}
-	if err := lock.Lock(); err != nil {
+	if err := s.migrateLegacyIfNeeded(ctx); err != nil {
 		return nil, err
 	}
-	defer func() { _ = lock.Unlock() }()
 	current, err := s.Load()
 	if err != nil {
 		return nil, err
@@ -453,6 +452,23 @@ func (s *Store) Rekey() (*Snapshot, error) {
 		return nil, fmt.Errorf("%w: no store to rekey", ErrCorrupt)
 	}
 	if !current.Encrypted {
+		return nil, fmt.Errorf("store is not encrypted; enable encryption first")
+	}
+	db, err := openSQLite(s.path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = db.Close() }()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, classifyDBErr(err, "begin rekey")
+	}
+	defer func() { _ = tx.Rollback() }()
+	cur, err := s.readSnapshot(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	if !cur.Encrypted {
 		return nil, fmt.Errorf("store is not encrypted; enable encryption first")
 	}
 	keyID, err := newKeyID()
@@ -466,38 +482,20 @@ func (s *Store) Rekey() (*Snapshot, error) {
 	if err := s.keys.Set(keyID, key); err != nil {
 		return nil, err
 	}
-	if err := ensureProfileIDs(current.Config); err != nil {
+	if err := writeStoreTx(ctx, tx, cur.Config, true, keyID, key); err != nil {
 		return nil, err
 	}
-	canonical, err := canonicalConfig(current.Config)
-	if err != nil {
+	if err := tx.Commit(); err != nil {
+		return nil, classifyDBErr(err, "commit rekey")
+	}
+	_ = vacuumDB(ctx, db)
+	_ = secureSidecars(s.path)
+	_ = db.Close()
+	if err := securePath(s.path); err != nil {
 		return nil, err
 	}
-	env, err := encrypt(keyID, key, canonical)
-	if err != nil {
-		return nil, err
-	}
-	nonce, err := base64.RawStdEncoding.DecodeString(env.Encryption.Nonce)
-	if err != nil {
-		return nil, err
-	}
-	ciphertext, err := base64.RawStdEncoding.DecodeString(env.Encryption.Ciphertext)
-	if err != nil {
-		return nil, err
-	}
-	verified, err := decrypt(key, nonce, ciphertext, keyID)
-	if err != nil || !bytes.Equal(verified, canonical) {
-		return nil, fmt.Errorf("%w: new envelope did not verify", ErrCorrupt)
-	}
-	data, err := json.MarshalIndent(env, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	if err := atomicWrite(s.path, data); err != nil {
-		return nil, err
-	}
-	// The old key is intentionally retained: ciphertext backups remain
-	// readable with the key ID they reference.
+	// The old key is intentionally retained in the key provider: encrypted
+	// backups remain readable with the key ID they reference.
 	return s.Load()
 }
 
@@ -799,36 +797,29 @@ func securePath(path string) error {
 	return nil
 }
 
-func atomicWrite(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	base := filepath.Base(path)
-	f, err := os.CreateTemp(dir, "."+base+".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	defer func() {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-	}()
-	if err := f.Chmod(0600); err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
+// secureSidecars refuses symlinked SQLite sidecar files and repairs their
+// permissions.
+func secureSidecars(path string) error {
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		p := path + suffix
+		fi, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: store sidecar is a symlink", ErrCorrupt)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("%w: store sidecar is not a regular file", ErrCorrupt)
+		}
+		if runtime.GOOS != "windows" && fi.Mode().Perm()&0077 != 0 {
+			if err := os.Chmod(p, 0600); err != nil {
+				return fmt.Errorf("%w: repair store sidecar mode: %v", ErrCorrupt, err)
+			}
+		}
 	}
 	return nil
 }

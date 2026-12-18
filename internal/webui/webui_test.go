@@ -18,7 +18,7 @@ import (
 
 func testStore(t *testing.T) *store.Store {
 	t.Helper()
-	st := store.New(filepath.Join(t.TempDir(), "connections.json"), &store.MemoryKeyProvider{Keys: map[string][]byte{}})
+	st := store.New(filepath.Join(t.TempDir(), "connections.db"), &store.MemoryKeyProvider{Keys: map[string][]byte{}})
 	if _, err := st.Save(store.Update{Mutate: func(c *config.Config) error {
 		c.Profiles = append(c.Profiles, config.Profile{
 			Name: "local",

@@ -40,7 +40,7 @@ func TestDatabaseDiscoveryEndpoint(t *testing.T) {
 		user = "postgres"
 	}
 	dir := t.TempDir()
-	st := store.New(dir+"/.querion/connections.json", &store.MemoryKeyProvider{Keys: map[string][]byte{}})
+	st := store.New(dir+"/.querion/connections.db", &store.MemoryKeyProvider{Keys: map[string][]byte{}})
 	if _, err := st.Save(store.Update{Mutate: func(c *config.Config) error {
 		c.Profiles = []config.Profile{{
 			Name: "local",

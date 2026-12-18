@@ -83,9 +83,9 @@ Keyboard: `/` focuses the filter, `a` adds, `r` refreshes, `e` edits the selecte
 
 ## Connections and storage
 
-Connections live in `~/.querion/connections.json` inside a `0700` directory. The file is `0600`.
+Connections live in the SQLite database `~/.querion/connections.db` inside a `0700` directory. The database file is `0600` (its WAL/SHM sidecars are kept `0600` too).
 
-By default the store is plaintext JSON so it works without a keychain dependency. **Encryption is opt-in.** Enable it from the TUI (**7) Encryption**) or with:
+By default the store is a plaintext SQLite database so it works without a keychain dependency. **Encryption is opt-in.** Enable it from the TUI (**7) Encryption**) or with:
 
 ```bash
 querion store encrypt
@@ -93,7 +93,9 @@ querion store rekey
 querion store decrypt
 ```
 
-When encryption is enabled, the whole file becomes an AES-256-GCM envelope. The 32-byte key is generated locally and stored in the OS keychain under service `querion`, account `store-key-<key_id>`; it is never written into the connection file, descriptor, JSON output, or logs. `store rekey` writes a new key under a new key ID and keeps the old key, so ciphertext backups remain readable. Losing the keychain item makes the encrypted store unrecoverable.
+When encryption is enabled, each profile payload (including its name and fingerprint) is stored as an AES-256-GCM envelope; the database keeps only the opaque profile ID, ordering, encryption metadata, and key ID in plaintext. The 32-byte key is generated locally and stored in the OS keychain under service `querion`, account `store-key-<key_id>`; it is never written into the connection file, descriptor, JSON output, or logs. `store rekey` writes a new key under a new key ID and keeps the old key, so encrypted backups remain readable. Losing the keychain item makes the encrypted store unrecoverable.
+
+An existing JSON store at `~/.querion/connections.json` is imported into `connections.db` automatically on first open (and moved aside as `connections.json.bak.<timestamp>`). Both plaintext and encrypted JSON stores are migrated, preserving the encryption state and key ID.
 
 `querion` accepts an empty connection list. A locked or corrupt store fails closed and disables writes; the TUI shows recovery instead of the create-first form.
 
@@ -139,7 +141,7 @@ Writes never use last-write-wins. Every save carries the store revision and a pe
 }
 ```
 
-On disk the store wraps connections in a versioned payload (`{"version":2,"connections":[...]}`). Each connection carries an immutable `id` that survives renames. Legacy config files use a `profiles` root and are handled only by `querion import`.
+On disk the store is a SQLite database with a `meta` table (schema version, encryption state, key ID) and a `profiles` table (ordered profiles keyed by an immutable `id`, with the profile JSON stored in a `payload` column). Each connection carries an immutable `id` that survives renames. Legacy JSON stores are migrated automatically; legacy config files use a `profiles` root and are handled only by `querion import`.
 
 - `credentials.provider` is `inline` (`${ENV}` references preferred) or `aws_secrets_manager`.
 - `aws` is optional: `profile`, `region`, and `ssm_tunnel` for port forwarding.
@@ -257,7 +259,7 @@ go test -tags=integration ./...
 ## Security notes
 
 - Tokens live in one keychain item (`querion` / `tokens`) and are never written to a token file. The daemon descriptor carries only the token generation.
-- The default store is plaintext at `0600`. Enable encryption when the file may be backed up, synced, or read by another OS user. Encryption protects the file at rest; it does not stop malware running as you, which can ask the keychain or the daemon.
+- The default SQLite store is plaintext at `0600`. Enable encryption when the database may be backed up, synced, or read by another OS user. Encryption protects profile payloads at rest; it does not stop malware running as you, which can ask the keychain or the daemon.
 - Inline plaintext passwords require an explicit per-entry confirmation. Prefer `${ENV}` or Secrets Manager references.
 - MCP transcripts may contain query results; treat dev databases accordingly.
 
