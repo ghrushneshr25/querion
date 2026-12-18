@@ -25,6 +25,8 @@ import (
 	"github.com/databahn/querion/internal/db"
 	"github.com/databahn/querion/internal/logbook"
 	"github.com/databahn/querion/internal/mcp"
+	"github.com/databahn/querion/internal/registry"
+	"github.com/databahn/querion/internal/secrets"
 	"github.com/databahn/querion/internal/store"
 	"github.com/databahn/querion/internal/tokens"
 	"github.com/databahn/querion/internal/version"
@@ -39,6 +41,10 @@ type Options struct {
 	Store   *store.Store
 	Tokens  *tokens.Set
 	Logger  *log.Logger
+	// Secrets and Tunnel override the default AWS secret resolver and SSM
+	// tunnel runner. They exist for integration tests and embedding.
+	Secrets *secrets.Resolver
+	Tunnel  registry.TunnelRunner
 }
 
 type Daemon struct {
@@ -59,6 +65,8 @@ type Daemon struct {
 	descriptorPath string
 	logger         *log.Logger
 	book           *logbook.Logger
+	secrets        *secrets.Resolver
+	tunnel         registry.TunnelRunner
 	stopOnce       sync.Once
 }
 
@@ -136,7 +144,7 @@ func New(opts Options) (*Daemon, error) {
 			return nil, err
 		}
 	}
-	mgr := db.NewManagerFromConfig(snap.Config, nil, nil)
+	mgr := db.NewManagerFromConfig(snap.Config, opts.Secrets, opts.Tunnel)
 	mgr.SetStoreState(snap.State)
 	listener, err := net.Listen("tcp", opts.Addr)
 	if err != nil {
@@ -162,6 +170,8 @@ func New(opts Options) (*Daemon, error) {
 		descriptorPath: filepath.Join(qdir, "server.json"),
 		logger:         opts.Logger,
 		book:           book,
+		secrets:        opts.Secrets,
+		tunnel:         opts.Tunnel,
 	}
 	d.server = &http.Server{
 		Handler:           d.buildHandler(),
@@ -475,7 +485,7 @@ func (d *Daemon) handleTest(w http.ResponseWriter, r *http.Request) {
 		if draft.Name == "" {
 			draft.Name = "draft"
 		}
-		err = db.TestProfile(r.Context(), draft, nil, nil)
+		err = db.TestProfile(r.Context(), draft, d.secrets, d.tunnel)
 	} else {
 		err = d.manager.Test(r.Context(), req.Name)
 	}
@@ -509,7 +519,7 @@ func (d *Daemon) handleDatabases(w http.ResponseWriter, r *http.Request) {
 		if draft.Name == "" {
 			draft.Name = "draft"
 		}
-		list, err = db.ListDatabases(r.Context(), draft, nil, nil)
+		list, err = db.ListDatabases(r.Context(), draft, d.secrets, d.tunnel)
 	} else {
 		list, err = d.manager.ListDatabases(r.Context(), req.Name)
 	}
