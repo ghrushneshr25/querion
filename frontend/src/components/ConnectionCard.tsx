@@ -21,6 +21,8 @@ export function transportLabel(entry: ProfileEntry): string {
 interface Props {
   entry: ProfileEntry;
   testing: boolean;
+  removing: boolean;
+  canManage: boolean;
   onTest: () => void;
   onDelete: () => void;
 }
@@ -28,11 +30,16 @@ interface Props {
 export default function ConnectionCard({
   entry,
   testing,
+  removing,
+  canManage,
   onTest,
   onDelete,
 }: Props) {
   const profile = entry.profile;
   const tunnel = profile.aws?.ssm_tunnel;
+  const disabledTitle = canManage
+    ? undefined
+    : "Requires full connection access or an administrator role";
   return (
     <article className="connection-card">
       <div className="card-head">
@@ -83,13 +90,22 @@ export default function ConnectionCard({
       ) : null}
 
       <div className="card-actions">
-        <Link className="button small" to={`/connections/${profile.id}/edit`}>
+        <Link className="button small" to={`/connections/${profile.id}`}>
+          View
+        </Link>
+        <Link
+          className={`button small${canManage ? "" : " disabled-link"}`}
+          to={canManage ? `/connections/${profile.id}/edit` : `/connections/${profile.id}`}
+          aria-disabled={!canManage}
+          title={disabledTitle}
+        >
           Edit
         </Link>
         <button
           className="button small"
           type="button"
-          disabled={testing}
+          disabled={testing || !canManage}
+          title={disabledTitle}
           onClick={onTest}
         >
           {testing ? "Testing…" : "Test"}
@@ -97,9 +113,11 @@ export default function ConnectionCard({
         <button
           className="button small danger"
           type="button"
+          disabled={!canManage || removing}
+          title={disabledTitle}
           onClick={onDelete}
         >
-          Remove
+          {removing ? "Removing…" : "Remove"}
         </button>
       </div>
     </article>

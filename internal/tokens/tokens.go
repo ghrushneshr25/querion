@@ -6,17 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
-
-	"github.com/zalando/go-keyring"
+	"os"
+	"path/filepath"
 )
 
-const (
-	service = "querion"
-	account = "tokens"
-)
-
-// Set is the single keychain item holding both bearer tokens.
+// Set is the local bearer-token set used by the daemon/CLI bridge in Personal
+// edition. It is stored in a 0600 file under ~/.querion/tokens.json.
 type Set struct {
 	Generation string `json:"generation"`
 	MCP        string `json:"mcp"`
@@ -48,29 +43,20 @@ func New() (Set, error) {
 	return Set{Generation: gen, MCP: mcp, Admin: admin}, nil
 }
 
-func keychainCall(fn func() error) error {
-	done := make(chan error, 1)
-	go func() { done <- fn() }()
-	select {
-	case err := <-done:
-		return err
-	case <-time.After(30 * time.Second):
-		return fmt.Errorf("keychain operation timed out")
+func tokenFilePath() string {
+	if p := os.Getenv("QUERION_TOKEN_FILE"); p != "" {
+		return p
 	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".querion", "tokens.json")
 }
 
-// Load reads the keychain token item.
-func Load() (Set, error) {
-	var raw string
-	if err := keychainCall(func() error {
-		var err error
-		raw, err = keyring.Get(service, account)
-		return err
-	}); err != nil {
-		return Set{}, fmt.Errorf("load tokens: %w", err)
-	}
+func decodeSet(raw []byte) (Set, error) {
 	var s Set
-	if err := json.Unmarshal([]byte(raw), &s); err != nil {
+	if err := json.Unmarshal(raw, &s); err != nil {
 		return Set{}, fmt.Errorf("parse tokens: %w", err)
 	}
 	if s.MCP == "" || s.Admin == "" {
@@ -79,27 +65,74 @@ func Load() (Set, error) {
 	return s, nil
 }
 
-// Save writes the single keychain token item.
+// Load reads the local 0600 token file.
+func Load() (Set, error) {
+	path := tokenFilePath()
+	if path == "" {
+		return Set{}, fmt.Errorf("load tokens: cannot determine home directory")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return Set{}, fmt.Errorf("load tokens: %w", err)
+	}
+	return decodeSet(raw)
+}
+
+// Save writes the local 0600 token file.
 func Save(s Set) error {
 	raw, err := json.Marshal(s)
 	if err != nil {
 		return err
 	}
-	if err := keychainCall(func() error {
-		return keyring.Set(service, account, string(raw))
-	}); err != nil {
+	path := tokenFilePath()
+	if path == "" {
+		return fmt.Errorf("save tokens: cannot determine home directory")
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("save tokens: %w", err)
 	}
+	tmp, err := os.CreateTemp(dir, ".tokens-*.tmp")
+	if err != nil {
+		return fmt.Errorf("save tokens: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("save tokens: %w", err)
+	}
+	if _, err := tmp.Write(raw); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("save tokens: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("save tokens: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("save tokens: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("save tokens: %w", err)
+	}
+	cleanup = false
 	return nil
 }
 
-// Ensure loads or creates the token set.
+// Ensure loads or creates the token set. Corrupt or unreadable existing files
+// are reported rather than overwritten.
 func Ensure() (Set, error) {
 	s, err := Load()
 	if err == nil {
 		return s, nil
 	}
-	if !errors.Is(err, keyring.ErrNotFound) {
+	if !errors.Is(err, os.ErrNotExist) {
 		return Set{}, err
 	}
 	s, err = New()

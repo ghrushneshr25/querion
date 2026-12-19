@@ -14,17 +14,17 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/databahn/querion/internal/apperrors"
 	"github.com/databahn/querion/internal/config"
 	"github.com/databahn/querion/internal/control"
 	"github.com/databahn/querion/internal/db"
+	"github.com/databahn/querion/internal/hostutil"
 	"github.com/databahn/querion/internal/logbook"
 	"github.com/databahn/querion/internal/mcp"
+	"github.com/databahn/querion/internal/platform"
 	"github.com/databahn/querion/internal/registry"
 	"github.com/databahn/querion/internal/secrets"
 	"github.com/databahn/querion/internal/store"
@@ -39,9 +39,16 @@ type Options struct {
 	Addr    string
 	Version string
 	Home    string
-	Store   *store.Store
+	Store   store.ConfigStore
 	Tokens  *tokens.Set
 	Logger  *log.Logger
+	// Platform enables the Commercial platform mode (PostgreSQL + RBAC +
+	// activity/retention + local/SSO authentication).
+	Platform *platform.App
+	// PersonalAuth enables the Personal edition dashboard auth mode ("none" or
+	// "password") backed by the local SQLite store.
+	PersonalAuth     string
+	PersonalAuthFile string
 	// UI mounts the embedded web dashboard on the same listener as the daemon.
 	// It is disabled unless explicitly requested.
 	UI bool
@@ -53,7 +60,9 @@ type Options struct {
 
 type Daemon struct {
 	mu             sync.RWMutex
-	store          *store.Store
+	store          store.ConfigStore
+	platform       *platform.App
+	platformUI     *platform.HTTPServer
 	manager        *db.Manager
 	tokens         tokens.Set
 	instance       string
@@ -73,6 +82,9 @@ type Daemon struct {
 	book           *logbook.Logger
 	secrets        *secrets.Resolver
 	tunnel         registry.TunnelRunner
+	workerCtx      context.Context
+	workerCancel   context.CancelFunc
+	workerWG       sync.WaitGroup
 	stopOnce       sync.Once
 }
 
@@ -97,8 +109,11 @@ func New(opts Options) (*Daemon, error) {
 			_ = book.Close()
 		}
 	}()
+	if opts.Store == nil && opts.Platform != nil {
+		opts.Store = opts.Platform.Connections
+	}
 	if opts.Store == nil {
-		opts.Store = store.New(filepath.Join(qdir, "connections.db"), store.KeychainProvider{})
+		opts.Store = store.New(filepath.Join(qdir, "connections.db"), store.FileKeyProvider{})
 	}
 	if opts.Version == "" {
 		opts.Version = version.Version
@@ -150,6 +165,20 @@ func New(opts Options) (*Daemon, error) {
 	tk := tokens.Set{}
 	if opts.Tokens != nil {
 		tk = *opts.Tokens
+	} else if opts.Platform != nil {
+		// Platform mode: local static MCP/admin tokens are not exposed.
+		// A random in-process admin token is used only for internal control calls;
+		// operators may pin it with QUERION_TOKEN for local CLI control access.
+		tk, err = tokens.New()
+		if err != nil {
+			book.Error("server", err)
+			lock.release()
+			return nil, err
+		}
+		if envToken := strings.TrimSpace(os.Getenv("QUERION_TOKEN")); envToken != "" {
+			tk.Admin = envToken
+		}
+		opts.Tokens = &tk
 	} else {
 		tk, err = tokens.Ensure()
 		if err != nil {
@@ -168,9 +197,13 @@ func New(opts Options) (*Daemon, error) {
 		return nil, err
 	}
 	port := listener.Addr().(*net.TCPAddr).Port
-	controlURL := "http://" + net.JoinHostPort(controlHost(bindHost), fmt.Sprint(port))
+	controlURL := "http://" + net.JoinHostPort(hostutil.PublicHost(bindHost), fmt.Sprint(port))
+	if opts.Platform != nil && strings.TrimSpace(opts.Platform.Cfg.PublicURL) == "" {
+		opts.Platform.Cfg.PublicURL = controlURL
+	}
 	d := &Daemon{
 		store:          opts.Store,
+		platform:       opts.Platform,
 		manager:        mgr,
 		tokens:         tk,
 		instance:       randomHex(16),
@@ -188,17 +221,33 @@ func New(opts Options) (*Daemon, error) {
 		book:           book,
 		secrets:        opts.Secrets,
 		tunnel:         opts.Tunnel,
+		workerCtx:      context.Background(),
+		workerCancel:   func() {},
 	}
 	if opts.UI {
-		uiSrv, uiErr := webui.New(opts.Store, control.New(d.url, tk.Admin))
-		if uiErr != nil {
-			_ = listener.Close()
-			mgr.Close()
-			lock.release()
-			return nil, uiErr
+		if opts.Platform != nil {
+			uiSrv := platform.NewHTTPServer(opts.Platform, control.New(d.url, tk.Admin))
+			uiSrv.SetAddress(d.host, fmt.Sprint(port))
+			d.platformUI = uiSrv
+		} else {
+			uiSrv, uiErr := webui.New(opts.Store, control.New(d.url, tk.Admin))
+			if uiErr != nil {
+				_ = listener.Close()
+				mgr.Close()
+				lock.release()
+				return nil, uiErr
+			}
+			if opts.PersonalAuth != "" {
+				if err := uiSrv.ConfigurePersonal(opts.PersonalAuth, opts.PersonalAuthFile); err != nil {
+					_ = listener.Close()
+					mgr.Close()
+					lock.release()
+					return nil, err
+				}
+			}
+			uiSrv.SetAddress(d.host, fmt.Sprint(port))
+			d.ui = uiSrv
 		}
-		uiSrv.SetAddress(d.host, fmt.Sprint(port))
-		d.ui = uiSrv
 	}
 	d.server = &http.Server{
 		Handler:           d.buildHandler(),
@@ -211,6 +260,11 @@ func New(opts Options) (*Daemon, error) {
 		mgr.Close()
 		lock.release()
 		return nil, err
+	}
+	if opts.Platform != nil {
+		d.workerCtx, d.workerCancel = context.WithCancel(context.Background())
+		d.workerWG.Add(1)
+		go d.platformWorker()
 	}
 	keepBook = true
 	d.logInfof("server", "daemon started url=%s generation=%d", d.url, mgr.Generation())
@@ -229,9 +283,21 @@ func randomHex(n int) string {
 func (d *Daemon) URL() string { return d.url }
 
 // UIEnabled reports whether the embedded web dashboard is mounted.
-func (d *Daemon) UIEnabled() bool { return d.ui != nil }
+func (d *Daemon) UIEnabled() bool { return d.ui != nil || d.platformUI != nil }
+
+// PersonalUI reports whether the dashboard uses Personal edition auth.
+func (d *Daemon) PersonalUI() bool { return d.ui != nil && d.ui.IsPersonal() }
+
+// UIBaseURL returns the dashboard base URL for platform/SSO mode.
+func (d *Daemon) UIBaseURL() string {
+	if d.platformUI == nil {
+		return ""
+	}
+	return "http://" + net.JoinHostPort(hostutil.PublicHost(d.host), fmt.Sprint(d.port))
+}
 
 // UILoginToken returns the one-time dashboard login token when UI is enabled.
+// In platform (SSO) mode there is no one-time token; it returns empty.
 func (d *Daemon) UILoginToken() string {
 	if d.ui == nil {
 		return ""
@@ -257,25 +323,7 @@ func validBindHost(host string) bool {
 	}
 }
 
-func controlHost(bindHost string) string {
-	switch bindHost {
-	case "", "0.0.0.0":
-		return "127.0.0.1"
-	case "::":
-		return "::1"
-	default:
-		return bindHost
-	}
-}
-
-func isLoopbackHost(host string) bool {
-	switch host {
-	case "127.0.0.1", "localhost", "::1":
-		return true
-	default:
-		return false
-	}
-}
+func isLoopbackHost(host string) bool { return hostutil.IsLoopbackHost(host) }
 
 func (d *Daemon) Run(ctx context.Context) error {
 	errCh := make(chan error, 1)
@@ -302,6 +350,10 @@ func (d *Daemon) Stop() error {
 		defer cancel()
 		_ = d.server.Shutdown(ctx)
 		_ = d.server.Close()
+		if d.workerCancel != nil {
+			d.workerCancel()
+		}
+		d.workerWG.Wait()
 		_ = d.manager.Close()
 		d.logInfof("server", "daemon stopped")
 		d.removeOwnDescriptor()
@@ -330,7 +382,7 @@ func (d *Daemon) buildHandler() http.Handler {
 	mcpServer := mcp.NewServer(d.manager)
 	stream := sdkmcp.NewStreamableHTTPHandler(func(*http.Request) *sdkmcp.Server {
 		return mcpServer
-	}, &sdkmcp.StreamableHTTPOptions{SessionTimeout: 0})
+	}, &sdkmcp.StreamableHTTPOptions{SessionTimeout: 30 * time.Minute})
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", d.hostGuard(d.handleHealth))
@@ -345,6 +397,9 @@ func (d *Daemon) buildHandler() http.Handler {
 	if d.ui != nil {
 		d.ui.Register(mux)
 	}
+	if d.platformUI != nil {
+		d.platformUI.Register(mux)
+	}
 	return http.NewCrossOriginProtection().Handler(mux)
 }
 
@@ -358,37 +413,12 @@ func (d *Daemon) hostGuard(h http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (d *Daemon) protect(v auth.TokenVerifier, h http.Handler) http.Handler {
-	inner := auth.RequireBearerToken(v, &auth.RequireBearerTokenOptions{AllowMissingExpiration: true})(h)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !d.hostOK(r) {
-			writeError(w, http.StatusForbidden, "host", "forbidden host")
-			return
-		}
-		if r.URL.Query().Get("token") != "" || r.URL.Query().Get("access_token") != "" {
-			writeError(w, http.StatusUnauthorized, "auth", "tokens must not be sent in the query string")
-			return
-		}
-		inner.ServeHTTP(&challengeWriter{ResponseWriter: w}, r)
-	})
+type statusWriter struct {
+	http.ResponseWriter
+	status int
 }
 
 type challengeWriter struct{ http.ResponseWriter }
-
-func (w *challengeWriter) WriteHeader(code int) {
-	if code == http.StatusUnauthorized {
-		w.Header().Set("WWW-Authenticate", "Bearer")
-	}
-	w.ResponseWriter.WriteHeader(code)
-}
-
-func (w *challengeWriter) Flush() {
-	if f, ok := w.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-func (w *challengeWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (d *Daemon) hostOK(r *http.Request) bool {
 	host, port, err := net.SplitHostPort(r.Host)
@@ -434,330 +464,6 @@ func (d *Daemon) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"nonce": d.nonce})
 }
 
-func (d *Daemon) snapshotStatus() control.Status {
-	st := control.Status{
-		Version:           d.version,
-		ControlAPIVersion: control.APIVersion,
-		PID:               os.Getpid(),
-		URL:               d.url + "/mcp",
-		Generation:        d.manager.Generation(),
-		Encryption:        "none",
-		StartedAt:         d.started,
-	}
-	snap, err := d.store.Load()
-	d.mu.RLock()
-	st.LastReloadError = d.lastReloadErr
-	d.mu.RUnlock()
-	if err != nil {
-		st.StoreState = storeStateOf(err)
-		d.manager.SetStoreState(st.StoreState)
-	} else {
-		st.StoreState = snap.State
-		st.StoreRevision = snap.Revision
-		st.ContentHash = snap.ContentHash
-		d.manager.SetStoreState(snap.State)
-		if snap.Encrypted {
-			st.Encryption = "aes-256-gcm"
-		} else {
-			st.Encryption = "none"
-		}
-	}
-	for _, p := range d.manager.Profiles() {
-		st.Profiles = append(st.Profiles, control.ProfileInfo{
-			ID: p.ID, Name: p.Name, Engine: p.EngineName(), Database: p.Connection.Database,
-			AllowWrites: p.AllowWrites, MaxRows: p.MaxRows,
-		})
-	}
-	return st
-}
-
-func (d *Daemon) handleStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, "method", "method not allowed")
-		return
-	}
-	writeJSON(w, http.StatusOK, d.snapshotStatus())
-}
-
-func (d *Daemon) handlePreview(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method", "method not allowed")
-		return
-	}
-	snap, err := d.store.Load()
-	if err != nil {
-		d.manager.SetStoreState(storeStateOf(err))
-		d.setReloadError(err)
-		writeError(w, http.StatusConflict, "store", err.Error())
-		return
-	}
-	diff, _ := compareProfiles(d.manager.Profiles(), snap.Config.Profiles)
-	writeJSON(w, http.StatusOK, control.ReloadPreview{
-		Generation:    d.manager.Generation(),
-		StoreRevision: snap.Revision,
-		ContentHash:   snap.ContentHash,
-		Diff:          diff,
-	})
-}
-
-func (d *Daemon) handleApply(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method", "method not allowed")
-		return
-	}
-	var req struct {
-		StoreRevision string `json:"store_revision"`
-		PreviewHash   string `json:"preview_hash"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "request", "invalid reload request")
-		return
-	}
-	if req.StoreRevision == "" || req.PreviewHash == "" {
-		writeError(w, http.StatusBadRequest, "request", "store_revision and preview_hash are required")
-		return
-	}
-	snap, err := d.store.Load()
-	if err != nil {
-		d.logError("store", err)
-		d.manager.SetStoreState(storeStateOf(err))
-		writeError(w, http.StatusConflict, "store", err.Error())
-		return
-	}
-	if req.StoreRevision != snap.Revision {
-		writeError(w, http.StatusConflict, "conflict", "store changed since preview")
-		return
-	}
-	if req.PreviewHash != snap.ContentHash {
-		writeError(w, http.StatusConflict, "conflict", "preview changed since preview")
-		return
-	}
-	oldProfiles := d.manager.Profiles()
-	gen, err := d.manager.Reload(snap.Config)
-	if err != nil {
-		d.setReloadError(err)
-		writeError(w, http.StatusUnprocessableEntity, "reload", err.Error())
-		return
-	}
-	d.setReloadError(nil)
-	d.manager.SetStoreState(snap.State)
-	diff, _ := compareProfiles(oldProfiles, snap.Config.Profiles)
-	writeJSON(w, http.StatusOK, control.ReloadApply{
-		Applied: true, Generation: gen, StoreRevision: snap.Revision, ContentHash: snap.ContentHash, Diff: diff,
-	})
-}
-
-func (d *Daemon) handleTest(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method", "method not allowed")
-		return
-	}
-	var req control.TestRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "request", "invalid test request")
-		return
-	}
-	start := time.Now()
-	var err error
-	if req.Draft != nil {
-		draft := *req.Draft
-		if draft.Name == "" {
-			draft.Name = "draft"
-		}
-		err = db.TestProfile(r.Context(), draft, d.secrets, d.tunnel)
-	} else {
-		err = d.manager.Test(r.Context(), req.Name)
-	}
-	res := control.TestResult{Name: req.Name, Draft: req.Draft != nil, OK: err == nil, LatencyMS: time.Since(start).Milliseconds()}
-	if err != nil {
-		d.logError("test", err)
-		var app *apperrors.Error
-		if errors.As(err, &app) {
-			res.ErrorKind = string(app.Kind)
-		}
-		res.Error = err.Error()
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (d *Daemon) handleDatabases(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method", "method not allowed")
-		return
-	}
-	var req control.TestRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "request", "invalid database list request")
-		return
-	}
-	d.logInfof("databases", "request name=%s draft=%v", req.Name, req.Draft != nil)
-	var list *db.DatabaseList
-	var err error
-	if req.Draft != nil {
-		draft := *req.Draft
-		if draft.Name == "" {
-			draft.Name = "draft"
-		}
-		list, err = db.ListDatabases(r.Context(), draft, d.secrets, d.tunnel)
-	} else {
-		list, err = d.manager.ListDatabases(r.Context(), req.Name)
-	}
-	if err != nil {
-		d.logError("databases", err)
-		kind := "database"
-		var app *apperrors.Error
-		if errors.As(err, &app) {
-			kind = string(app.Kind)
-		}
-		writeError(w, http.StatusUnprocessableEntity, kind, err.Error())
-		return
-	}
-	d.logInfof("databases", "listed=%d maintenance=%s", len(list.Databases), list.MaintenanceDatabase)
-	writeJSON(w, http.StatusOK, control.DatabaseList{
-		Databases:           list.Databases,
-		MaintenanceDatabase: list.MaintenanceDatabase,
-	})
-}
-
-func (d *Daemon) handleTokenRotate(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method", "method not allowed")
-		return
-	}
-	tk, err := tokens.Rotate()
-	if err != nil {
-		d.logError("tokens", err)
-		writeError(w, http.StatusInternalServerError, "tokens", err.Error())
-		return
-	}
-	d.mu.Lock()
-	d.tokens = tk
-	d.mu.Unlock()
-	_ = d.writeDescriptor()
-	writeJSON(w, http.StatusOK, control.TokenRotateResult{TokenGeneration: tk.Generation})
-}
-
-func (d *Daemon) handleShutdown(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeError(w, http.StatusMethodNotAllowed, "method", "method not allowed")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-	go func() { _ = d.Stop() }()
-}
-
-func (d *Daemon) logInfof(component, format string, args ...any) {
-	if d.book != nil {
-		d.book.Infof(component, format, args...)
-	}
-}
-
-func (d *Daemon) logErrorf(component, format string, args ...any) {
-	if d.book != nil {
-		d.book.Errorf(component, format, args...)
-	}
-}
-
-func (d *Daemon) logError(component string, err error) {
-	if d.book != nil {
-		d.book.Error(component, err)
-	}
-}
-
-func (d *Daemon) setReloadError(err error) {
-	if err != nil {
-		d.logError("reload", err)
-	}
-	d.mu.Lock()
-	if err == nil {
-		d.lastReloadErr = ""
-	} else {
-		d.lastReloadErr = redact(err.Error())
-	}
-	d.mu.Unlock()
-}
-
-func storeStateOf(err error) string {
-	if errors.Is(err, store.ErrCorrupt) {
-		return "corrupt"
-	}
-	return "locked"
-}
-
-func redact(s string) string {
-	// Control responses never carry raw DB/AWS text. Keep the error kind and a
-	// short message; the full detail belongs in the local log.
-	if len(s) > 300 {
-		return s[:300]
-	}
-	return s
-}
-
-func compareProfiles(old, next []config.Profile) (control.Diff, bool) {
-	oldMap := map[string]config.Profile{}
-	nextMap := map[string]config.Profile{}
-	for _, p := range old {
-		oldMap[p.Name] = p
-	}
-	for _, p := range next {
-		nextMap[p.Name] = p
-	}
-	var diff control.Diff
-	for name, p := range nextMap {
-		op, ok := oldMap[name]
-		if !ok {
-			diff.Added = append(diff.Added, name)
-			diff.SecurityRelevant = true
-			diff.SecurityDetail = append(diff.SecurityDetail, name+" (added)")
-			continue
-		}
-		if !sameJSON(op, p) {
-			diff.Changed = append(diff.Changed, name)
-			if securityChanged(op, p) {
-				diff.SecurityRelevant = true
-				diff.SecurityDetail = append(diff.SecurityDetail, name)
-			}
-		}
-	}
-	for name := range oldMap {
-		if _, ok := nextMap[name]; !ok {
-			diff.Removed = append(diff.Removed, name)
-			diff.SecurityRelevant = true
-			diff.SecurityDetail = append(diff.SecurityDetail, name+" (removed)")
-		}
-	}
-	sort.Strings(diff.Added)
-	sort.Strings(diff.Removed)
-	sort.Strings(diff.Changed)
-	sort.Strings(diff.SecurityDetail)
-	return diff, diff.SecurityRelevant
-}
-
-func sameJSON(a, b any) bool {
-	ja, _ := json.Marshal(a)
-	jb, _ := json.Marshal(b)
-	return string(ja) == string(jb)
-}
-
-func securityChanged(a, b config.Profile) bool {
-	if a.EngineName() != b.EngineName() {
-		return true
-	}
-	if a.AllowWrites != b.AllowWrites {
-		return true
-	}
-	if a.Credentials.Provider != b.Credentials.Provider || a.Credentials.Password != b.Credentials.Password ||
-		a.Credentials.SecretID != b.Credentials.SecretID || a.Credentials.Profile != b.Credentials.Profile ||
-		a.Credentials.Region != b.Credentials.Region || a.Credentials.UsernameField != b.Credentials.UsernameField ||
-		a.Credentials.PasswordField != b.Credentials.PasswordField || a.Credentials.VersionStage != b.Credentials.VersionStage {
-		return true
-	}
-	ac, bc := a.Connection, b.Connection
-	return ac.Host != bc.Host || ac.Port != bc.Port || ac.Database != bc.Database || ac.User != bc.User ||
-		ac.SSLMode != bc.SSLMode || ac.SSLRootCert != bc.SSLRootCert || ac.SSLCert != bc.SSLCert || ac.SSLKey != bc.SSLKey ||
-		ac.AllowInsecureTunnelTLS != bc.AllowInsecureTunnelTLS || !sameJSON(a.AWS, b.AWS)
-}
-
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -766,38 +472,6 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeError(w http.ResponseWriter, status int, kind, msg string) {
 	writeJSON(w, status, control.ErrorEnvelope{Error: control.ErrorBody{Kind: kind, Message: msg}})
-}
-
-func PreflightEnv(cfg *config.Config) error {
-	for _, p := range cfg.Profiles {
-		for _, name := range envRefs(p.Credentials.Password) {
-			if _, ok := os.LookupEnv(name); !ok {
-				return apperrors.New(apperrors.KindCredentials, p.Name,
-					fmt.Sprintf("environment variable %s is not set in the daemon launch environment; export it and restart querion", name))
-			}
-		}
-	}
-	return nil
-}
-
-func envRefs(s string) []string {
-	var out []string
-	for {
-		start := strings.Index(s, "${")
-		if start < 0 {
-			return out
-		}
-		s = s[start+2:]
-		end := strings.IndexByte(s, '}')
-		if end < 0 {
-			return out
-		}
-		name := s[:end]
-		if name != "" {
-			out = append(out, name)
-		}
-		s = s[end+1:]
-	}
 }
 
 func (d *Daemon) writeDescriptor() error {

@@ -265,6 +265,74 @@ func TestDaemonServesEmbeddedUIAlongsideControlAPI(t *testing.T) {
 	}
 }
 
+func TestTokenRotationRefreshesEmbeddedDashboardControlClient(t *testing.T) {
+	t.Setenv("TEST_PG_PASSWORD", "test")
+	home := t.TempDir()
+	t.Setenv("QUERION_TOKEN_FILE", filepath.Join(home, ".querion", "tokens.json"))
+	st := uiTestStore(t, home)
+	tk := tokens.Set{Generation: "gen", MCP: "mcp-token", Admin: "admin-token"}
+	d, err := New(Options{Home: home, Store: st, Tokens: &tk, Version: "test", UI: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = d.Run(ctx) }()
+	cl := waitDaemonHealth(t, d, tk)
+	t.Cleanup(func() { _ = d.Stop() })
+
+	base := "http://" + d.ListenerAddr().String()
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{
+		Jar: jar,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Get(base + "/login?token=" + d.UILoginToken())
+	if err != nil {
+		t.Fatal(err)
+	}
+	drainClose(resp)
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("login status = %d", resp.StatusCode)
+	}
+	uiState := func() map[string]any {
+		req, _ := http.NewRequest(http.MethodGet, base+"/api/state", nil)
+		req.Header.Set("X-Querion-UI", "1")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("state status = %d: %v", resp.StatusCode, out)
+		}
+		return out
+	}
+	if daemon, _ := uiState()["daemon"].(map[string]any); daemon["ok"] != true {
+		t.Fatalf("initial daemon state = %v", daemon)
+	}
+	if _, err := cl.RotateTokens(ctx); err != nil {
+		t.Fatalf("rotate tokens: %v", err)
+	}
+	rotated, err := tokens.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := control.New(d.URL(), tk.Admin).Status(ctx); err == nil {
+		t.Fatal("old admin token still accepted after rotation")
+	}
+	if _, err := control.New(d.URL(), rotated.Admin).Status(ctx); err != nil {
+		t.Fatalf("new admin token rejected: %v", err)
+	}
+	if daemon, _ := uiState()["daemon"].(map[string]any); daemon["ok"] != true {
+		t.Fatalf("daemon state after rotation = %v", daemon)
+	}
+}
+
 func TestDaemonPortConflictAndLockRelease(t *testing.T) {
 	t.Setenv("TEST_PG_PASSWORD", "test")
 	home := t.TempDir()

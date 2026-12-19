@@ -423,7 +423,7 @@ func TestDaemonLifecycleWithMockedBackends(t *testing.T) {
 	}
 
 	// Token rotation invalidates the old admin token and updates the
-	// descriptor and keychain-backed token item.
+	// descriptor and local token file.
 	rotated, err := cl.RotateTokens(ctx)
 	if err != nil {
 		t.Fatal(err)

@@ -7,7 +7,7 @@ Querion is a local PostgreSQL connection manager and [Model Context Protocol](ht
 - Go 1.25+ to build
 - Node.js 20.19+ and npm are required only when developing or rebuilding the embedded web dashboard; released Go builds and tests use the committed `internal/ui/dist` assets and do not need Node.js at runtime
 - PostgreSQL reachable from your machine
-- An OS keychain (macOS Keychain, Windows Credential Manager, or Linux Secret Service) for daemon tokens and for optional store encryption
+- Local `0600` files under `~/.querion` for Personal daemon tokens, optional store encryption keys, and Personal password credentials (created on demand; no OS keychain is used)
 - For AWS-backed profiles: [AWS CLI v2](https://docs.aws.amazon.com/cli/), [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html), and named profiles in `~/.aws/credentials` / `~/.aws/config`
 
 ## Install
@@ -126,7 +126,7 @@ Vite listens on `http://127.0.0.1:5173` and proxies `/api` and `/login` to `http
 
 Connections live in the SQLite database `~/.querion/connections.db` inside a `0700` directory. The database file is `0600` (its WAL/SHM sidecars are kept `0600` too).
 
-By default the store is a plaintext SQLite database so it works without a keychain dependency. **Encryption is opt-in.** Enable it from the TUI (**7) Encryption**) or with:
+By default the store is a plaintext SQLite database so it works without a local key file dependency. **Encryption is opt-in.** Enable it from the TUI (**7) Encryption**) or with:
 
 ```bash
 querion store encrypt
@@ -134,7 +134,9 @@ querion store rekey
 querion store decrypt
 ```
 
-When encryption is enabled, each profile payload (including its name and fingerprint) is stored as an AES-256-GCM envelope; the database keeps only the opaque profile ID, ordering, encryption metadata, and key ID in plaintext. The 32-byte key is generated locally and stored in the OS keychain under service `querion`, account `store-key-<key_id>`; it is never written into the connection file, descriptor, JSON output, or logs. `store rekey` writes a new key under a new key ID and keeps the old key, so encrypted backups remain readable. Losing the keychain item makes the encrypted store unrecoverable.
+When encryption is enabled, each profile payload (including its name and fingerprint) is stored as an AES-256-GCM envelope; the database keeps only the opaque profile ID, ordering, encryption metadata, and key ID in plaintext. The 32-byte key is generated locally and stored at `~/.querion/keys/store-<key_id>` (`0600`; override the directory with `QUERION_KEY_DIR`); it is never written into the connection file, descriptor, JSON output, or logs. No macOS or OS keychain is used. `store rekey` writes a new key under a new key ID and keeps the old key, so encrypted backups remain readable. Losing the local key file makes the encrypted store unrecoverable.
+
+**Upgrading from v0.1:** v0.2 removes OS keychain integration completely. Keys and daemon tokens that v0.1 stored in the OS keychain are not imported automatically. If a v0.1 encrypted store reports a missing key, export the old key from the OS keychain yourself, store it as base64 in `~/.querion/keys/store-<key_id>` with mode `0600`, and reopen the store — or recreate the store. Personal daemon tokens regenerate in `~/.querion/tokens.json` on first start.
 
 An existing JSON store at `~/.querion/connections.json` is imported into `connections.db` automatically on first open (and moved aside as `connections.json.bak.<timestamp>`). Both plaintext and encrypted JSON stores are migrated, preserving the encryption state and key ID.
 
@@ -157,7 +159,7 @@ An existing JSON store at `~/.querion/connections.json` is imported into `connec
 | `querion ui [--host 127.0.0.1] [--port 8080] [--no-open]` | Run the daemon with the embedded web dashboard, single listener, one-time login URL |
 | `querion serve --http [--host 127.0.0.1] [--port 7777]` | Run the foreground control/MCP HTTP daemon (dashboard disabled unless `--ui`) |
 | `querion serve --ui [--host 127.0.0.1] [--port 7777]` | Run the foreground HTTP daemon with the embedded web dashboard mounted |
-| `querion token rotate` | Rotate both daemon tokens in one keychain item |
+| `querion token rotate` | Rotate both Personal daemon tokens in `~/.querion/tokens.json` (`0600`) |
 | `querion stop` | Stop the daemon through the authenticated control API |
 
 Writes never use last-write-wins. Every save carries the store revision and a per-connection fingerprint. A conflict keeps the draft, reports a field-level diff with secrets redacted, and offers merge, keep mine, take theirs, save as a copy, or cancel. The TUI implements those choices; scripted commands return the conflict.
@@ -249,9 +251,9 @@ The supported path is the stdio bridge. Merge [`examples/cursor-mcp.json`](examp
 }
 ```
 
-`querion connect` finds or starts the daemon, verifies the daemon nonce, reads only the MCP token from the keychain, mirrors the tool list over stdio, and forwards calls. On a backend loss it returns a definitive error for the in-flight call and reconnects for subsequent calls; writes are never replayed.
+`querion connect` finds or starts the daemon, verifies the daemon nonce, reads the MCP token from `~/.querion/tokens.json` (`0600`, override with `QUERION_TOKEN_FILE`) in Personal edition or from `QUERION_CLIENT_ID`/`QUERION_CLIENT_SECRET` (or `QUERION_TOKEN`) in Commercial edition, mirrors the tool list over stdio, and forwards calls. On a backend loss it returns a definitive error for the in-flight call and reconnects for subsequent calls; writes are never replayed.
 
-For a direct HTTP host, use `querion endpoint --json` for the URL and fetch the MCP token from the keychain item `querion` / `tokens` yourself. Querion does not print tokens. The daemon binds loopback only and checks the exact `Host` and port.
+For a direct HTTP host, use `querion endpoint --json` for the URL. In Personal edition, read the MCP token from `~/.querion/tokens.json` (`0600`, field `mcp`; override the path with `QUERION_TOKEN_FILE`) yourself. In Commercial edition, create a per-user MCP `client_id` and `client_secret` from your account and send them as HTTP Basic credentials or as a Bearer `client_id:client_secret` token (a session bearer token also works for MCP). Querion does not print tokens. The daemon binds loopback only and checks the exact `Host` and port.
 
 ## MCP tools
 
@@ -262,9 +264,9 @@ For a direct HTTP host, use `querion endpoint --json` for the URL and fetch the 
 | `describe_table` | Columns, types, nullability, primary key |
 | `execute_read_query` | Single `SELECT` / `EXPLAIN` |
 | `execute_write_query` | `INSERT` / `UPDATE` / `DELETE` when `allow_writes` is true |
-| `list_profiles` | IDs, names, engine, database, write policy, row cap, generation; never secrets |
+| `list_profiles` | IDs, names, engine, database, write policy, row cap, effective access level, enabled state, generation; never secrets |
 
-DDL is always rejected. Multi-statement SQL is rejected. Unknown-profile errors list the available names.
+DDL is always rejected. Multi-statement SQL is rejected. Multi-statement detection ignores comments, quoted strings, and dollar-quoted bodies; `SELECT ... INTO` and `FOR UPDATE`/`FOR SHARE` are treated as writes, and data-modifying CTEs are classified as writes. Unknown-profile errors list the available names; Commercial edition limits that list to connections the caller can access.
 
 ## Refresh behavior
 
@@ -277,7 +279,7 @@ The two-phase preview/apply path remains for external edits and manual recovery:
 
 Profiles carry an immutable `id`; `name` is a unique mutable label. Renaming a profile does not change its identity, and the TUI keeps its selection on the same connection when another TUI renames it. Unchanged profiles keep their live sessions and resolved credentials; restart the daemon or change the profile to re-resolve `${ENV}` or Secrets Manager.
 
-The daemon holds a read lock from connect through row consumption, so a long query blocks reload rather than mixing snapshots. Changed or removed runtimes are closed after the swap; pools close before tunnels. The store schema is version 2; a version 1 store is rejected and must be recreated.
+Queries lease their connection runtime instead of holding the manager lock for the whole query, so status, unrelated profiles, and reload preparation are not blocked by a slow query. Reload waits only for leases on changed or removed runtimes to drain before closing them; pools close before tunnels. The store schema is version 2; a version 1 store is rejected and must be recreated.
 
 ## Tests
 
@@ -305,8 +307,8 @@ go test -tags=integration ./...
 
 ## Security notes
 
-- Tokens live in one keychain item (`querion` / `tokens`) and are never written to a token file. The daemon descriptor carries only the token generation.
-- The default SQLite store is plaintext at `0600`. Enable encryption when the database may be backed up, synced, or read by another OS user. Encryption protects profile payloads at rest; it does not stop malware running as you, which can ask the keychain or the daemon.
+- Personal edition daemon tokens live in `~/.querion/tokens.json` at `0600` (override with `QUERION_TOKEN_FILE`) and are written atomically; corrupt files are reported rather than overwritten. The daemon descriptor carries only the token generation. Commercial edition does not write Personal tokens: MCP uses per-user `client_id`/`client_secret` credentials (stored server-side as SHA-256 hashes, shown once), and control endpoints require `QUERION_TOKEN`.
+- The default SQLite store is plaintext at `0600`. Enable encryption when the database may be backed up, synced, or read by another OS user. Encryption protects profile payloads at rest; it does not stop malware running as you, which can ask the local key file or the daemon.
 - Inline plaintext passwords require an explicit per-entry confirmation. Prefer `${ENV}` or Secrets Manager references.
 - MCP transcripts may contain query results; treat dev databases accordingly.
 - The web dashboard login URL contains a single-use token; keep it private. The session cookie is `HttpOnly` and same-origin, mutating requests require the `X-Querion-UI` header, and the exact host/port must match the configured listener. Avoid wildcard binds unless you intentionally expose the daemon and dashboard to other hosts on the network.

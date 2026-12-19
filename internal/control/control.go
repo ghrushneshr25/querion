@@ -15,6 +15,8 @@ type ProfileInfo struct {
 	Database    string `json:"database"`
 	AllowWrites bool   `json:"allow_writes"`
 	MaxRows     int    `json:"max_rows"`
+	AccessLevel string `json:"access_level,omitempty"`
+	Enabled     bool   `json:"enabled"`
 }
 
 type Status struct {

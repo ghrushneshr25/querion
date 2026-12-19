@@ -10,12 +10,18 @@ import (
 
 	_ "github.com/databahn/querion/internal/builtin"
 	"github.com/databahn/querion/internal/server"
-	"github.com/zalando/go-keyring"
 )
 
 func TestMain(m *testing.M) {
-	keyring.MockInit()
-	os.Exit(m.Run())
+	home, err := os.MkdirTemp("", "querion-cli-home-")
+	if err == nil {
+		_ = os.Setenv("HOME", home)
+	}
+	code := m.Run()
+	if home != "" {
+		_ = os.RemoveAll(home)
+	}
+	os.Exit(code)
 }
 
 func TestUIFlagDefaults(t *testing.T) {

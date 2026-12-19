@@ -70,7 +70,7 @@ func (AWSCLI) Start(ctx context.Context, p registry.TunnelProfile) (int, func() 
 	configureProcess(cmd)
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Cancel = func() error { return killProcessTree(cmd) }
-	var stdout, stderr bytes.Buffer
+	var stdout, stderr syncBuffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
@@ -117,6 +117,24 @@ type processWait struct {
 	err  error
 }
 
+// syncBuffer lets exec.Cmd write while readiness polling reads process output.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func readinessTimeout() time.Duration {
 	if raw := strings.TrimSpace(os.Getenv("QUERION_SSM_READY_TIMEOUT")); raw != "" {
 		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
@@ -126,7 +144,7 @@ func readinessTimeout() time.Duration {
 	return 60 * time.Second
 }
 
-func waitForListen(ctx context.Context, port int, timeout time.Duration, stdout, stderr *bytes.Buffer, wait *processWait) error {
+func waitForListen(ctx context.Context, port int, timeout time.Duration, stdout, stderr *syncBuffer, wait *processWait) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		select {
@@ -158,7 +176,7 @@ func waitForListen(ctx context.Context, port int, timeout time.Duration, stdout,
 	return fmt.Errorf("timeout waiting for SSM forward on port %d after %s: %s", port, timeout.Round(time.Second), processOutput(stdout, stderr))
 }
 
-func processOutput(stdout, stderr *bytes.Buffer) string {
+func processOutput(stdout, stderr interface{ String() string }) string {
 	out := strings.TrimSpace(stderr.String() + "\n" + stdout.String())
 	if out == "" {
 		return "no output from aws ssm/session-manager-plugin"

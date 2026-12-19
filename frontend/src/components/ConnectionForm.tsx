@@ -1,7 +1,8 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { APIError } from "../api";
 import { useApp } from "../context";
+import { paramScalar } from "../format";
 import type {
   AWSConfig,
   Connection,
@@ -38,12 +39,6 @@ function emptyProfile(): Profile {
 
 function cloneProfile(profile: Profile): Profile {
   return JSON.parse(JSON.stringify(profile)) as Profile;
-}
-
-function paramScalar(params: Record<string, unknown> | undefined, key: string): string {
-  const raw = params?.[key];
-  if (Array.isArray(raw)) return raw.length ? String(raw[0] ?? "") : "";
-  return raw === undefined || raw === null ? "" : String(raw);
 }
 
 function caSource(profile: Profile): string {
@@ -157,8 +152,21 @@ function CheckboxField({
 }
 
 export default function ConnectionForm({ existing }: { existing?: ProfileEntry }) {
-  const { save, testDraft, notify } = useApp();
+  const { save, testDraft, notify, state } = useApp();
   const navigate = useNavigate();
+  const activeRef = useRef(true);
+  const baselineRevision = useRef(state?.store.revision ?? "");
+  useEffect(() => {
+    activeRef.current = true;
+    return () => {
+      activeRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (!baselineRevision.current && state?.store.revision) {
+      baselineRevision.current = state.store.revision;
+    }
+  }, [state]);
   const initial = existing?.profile ?? emptyProfile();
   const existingPassword = initial.credentials.password ?? "";
   const [profile, setProfile] = useState<Profile>(() => cloneProfile(initial));
@@ -318,6 +326,7 @@ export default function ConnectionForm({ existing }: { existing?: ProfileEntry }
     setMessage({ kind: "info", text: "Testing connection through the daemon…" });
     try {
       const result = await testDraft(candidate);
+      if (!activeRef.current) return;
       if (result.ok) {
         setMessage({
           kind: "ok",
@@ -328,12 +337,13 @@ export default function ConnectionForm({ existing }: { existing?: ProfileEntry }
         setMessage({ kind: "error", text: result.error || "Connection test failed." });
       }
     } catch (err) {
+      if (!activeRef.current) return;
       setMessage({
         kind: "error",
         text: err instanceof Error ? err.message : "Connection test failed.",
       });
     } finally {
-      setBusy(null);
+      if (activeRef.current) setBusy(null);
     }
   }
 
@@ -352,6 +362,7 @@ export default function ConnectionForm({ existing }: { existing?: ProfileEntry }
       if (testBeforeSave) {
         setMessage({ kind: "info", text: "Testing before save…" });
         const result = await testDraft(candidate);
+        if (!activeRef.current) return;
         if (!result.ok) {
           setMessage({
             kind: "error",
@@ -360,13 +371,20 @@ export default function ConnectionForm({ existing }: { existing?: ProfileEntry }
           return;
         }
       }
-      await save(candidate, existing?.profile.id);
+      if (!activeRef.current) return;
+      await save(
+        candidate,
+        existing?.profile.id,
+        baselineRevision.current || undefined,
+      );
+      if (!activeRef.current) return;
       if (existing?.profile.id) {
         navigate(`/connections/${existing.profile.id}`);
       } else {
-        navigate("/");
+        navigate("/connections");
       }
     } catch (err) {
+      if (!activeRef.current) return;
       if (err instanceof APIError && err.status === 409) {
         setMessage({
           kind: "error",
@@ -379,7 +397,7 @@ export default function ConnectionForm({ existing }: { existing?: ProfileEntry }
         });
       }
     } finally {
-      setBusy(null);
+      if (activeRef.current) setBusy(null);
     }
   }
 

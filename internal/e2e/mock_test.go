@@ -14,7 +14,6 @@ import (
 	"github.com/databahn/querion/internal/config"
 	"github.com/databahn/querion/internal/policy"
 	"github.com/databahn/querion/internal/registry"
-	"github.com/zalando/go-keyring"
 )
 
 // The e2e tests exercise the real store, daemon, control API, MCP protocol,
@@ -29,10 +28,18 @@ const (
 )
 
 func TestMain(m *testing.M) {
-	// Both the store key provider and daemon tokens use the OS keychain. The
-	// in-memory mock keeps the e2e tests hermetic.
-	keyring.MockInit()
-	os.Exit(m.Run())
+	// Isolate token/key files and HOME state per test binary.
+	home, err := os.MkdirTemp("", "querion-e2e-home-")
+	if err == nil {
+		_ = os.Setenv("HOME", home)
+		_ = os.Setenv("QUERION_KEY_DIR", home+"/.querion/keys")
+		_ = os.Setenv("QUERION_PLATFORM_KEY_DIR", home+"/.querion/platform-keys")
+	}
+	code := m.Run()
+	if home != "" {
+		_ = os.RemoveAll(home)
+	}
+	os.Exit(code)
 }
 
 var (

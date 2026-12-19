@@ -18,12 +18,13 @@ import (
 	"github.com/databahn/querion/internal/config"
 	"github.com/databahn/querion/internal/control"
 	"github.com/databahn/querion/internal/db"
+	"github.com/databahn/querion/internal/hostutil"
 	"github.com/databahn/querion/internal/store"
 	"github.com/databahn/querion/internal/ui"
 )
 
 type Server struct {
-	store   *store.Store
+	store   store.ConfigStore
 	control *control.Client
 
 	mu         sync.Mutex
@@ -31,11 +32,19 @@ type Server struct {
 	session    string
 	host       string
 	port       string
+
+	personalMode     bool
+	personalAuth     string // none | password
+	personalAuthFile string
+	personalSessions map[string]time.Time
+	personalMu       sync.Mutex
+	personalSettings personalSettings
 }
 
 type profileEntry struct {
 	Profile         *config.Profile `json:"profile"`
 	HasInlineSecret bool            `json:"has_inline_secret"`
+	AccessLevel     string          `json:"access_level,omitempty"`
 }
 
 type storeState struct {
@@ -61,7 +70,7 @@ type stateResponse struct {
 	Profiles []profileEntry `json:"profiles"`
 }
 
-func New(st *store.Store, cl *control.Client) (*Server, error) {
+func New(st store.ConfigStore, cl *control.Client) (*Server, error) {
 	login, err := randomToken()
 	if err != nil {
 		return nil, err
@@ -70,10 +79,24 @@ func New(st *store.Store, cl *control.Client) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{store: st, control: cl, loginToken: login, session: session}, nil
+	return &Server{
+		store: st, control: cl, loginToken: login, session: session,
+		personalSessions: map[string]time.Time{},
+		personalSettings: defaultPersonalSettings(),
+	}, nil
 }
 
 func (s *Server) LoginToken() string { return s.loginToken }
+
+// SetControlToken updates the daemon control client after token rotation.
+func (s *Server) SetControlToken(token string) {
+	if s.control != nil {
+		s.control.SetAdminToken(token)
+	}
+}
+
+// IsPersonal reports whether the dashboard is running in Personal edition mode.
+func (s *Server) IsPersonal() bool { return s.personalMode }
 
 // SetPort configures the port used by the host guard. It is retained for
 // callers that only need the port; SetAddress also records the bind host.
@@ -90,7 +113,9 @@ func (s *Server) SetAddress(host, port string) {
 // security headers are applied; standalone callers should use Handler.
 func (s *Server) Register(mux *http.ServeMux) {
 	wrap := s.securityHeaders
-	mux.Handle("/login", wrap(http.HandlerFunc(s.handleLogin)))
+	if !s.personalMode {
+		mux.Handle("/login", wrap(http.HandlerFunc(s.handleLogin)))
+	}
 	mux.Handle("/api", wrap(s.requireSession(s.handleAPIRoot)))
 	mux.Handle("/api/state", wrap(s.requireSession(s.handleState)))
 	mux.Handle("/api/connections", wrap(s.requireSession(s.handleAdd)))
@@ -98,9 +123,33 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.Handle("/api/connections/delete", wrap(s.requireSession(s.handleDelete)))
 	mux.Handle("/api/test", wrap(s.requireSession(s.handleTest)))
 	mux.Handle("/api/apply", wrap(s.requireSession(s.handleApply)))
-	mux.Handle("/api/", wrap(s.requireSession(s.handleAPINotFound)))
-	mux.Handle("/assets/", wrap(s.requireSession(s.handleAsset)))
-	mux.Handle("/", wrap(s.requireSession(s.handleSPA)))
+	if s.personalMode {
+		mux.Handle("/auth/config", wrap(http.HandlerFunc(s.handlePersonalConfig)))
+		mux.Handle("/auth/providers", wrap(http.HandlerFunc(s.handlePersonalProviders)))
+		mux.Handle("/auth/local/login", wrap(http.HandlerFunc(s.handlePersonalLogin)))
+		mux.Handle("/auth/logout", wrap(http.HandlerFunc(s.handlePersonalLogout)))
+		mux.Handle("/auth/", wrap(http.HandlerFunc(s.handlePersonalNotFound)))
+		mux.Handle("/api/v1/auth/session", wrap(s.requireSession(s.handlePersonalSession)))
+		mux.Handle("/api/v1/activity/overview", wrap(s.requireSession(s.handlePersonalOverview)))
+		mux.Handle("/api/v1/activity/retention", wrap(s.requireSession(s.handlePersonalRetention)))
+		mux.Handle("/api/v1/activity/requests", wrap(s.requireSession(s.handlePersonalEmptyPage)))
+		mux.Handle("/api/v1/activity/requests/", wrap(s.requireSession(s.handlePersonalNotFound)))
+		mux.Handle("/api/v1/activity/executions", wrap(s.requireSession(s.handlePersonalEmptyPage)))
+		mux.Handle("/api/v1/activity/executions/", wrap(s.requireSession(s.handlePersonalNotFound)))
+		mux.Handle("/api/v1/activity/audit", wrap(s.requireSession(s.handlePersonalEmptyPage)))
+		mux.Handle("/api/v1/platform/status", wrap(s.requireSession(s.handlePersonalStatus)))
+		mux.Handle("/api/v1/platform/settings", wrap(s.requireSession(s.handlePersonalSettings)))
+		mux.Handle("/api/v1/roles", wrap(s.requireSession(s.handlePersonalRoles)))
+		mux.Handle("/api/v1/scopes", wrap(s.requireSession(s.handlePersonalScopes)))
+		mux.Handle("/api/v1/connections/", wrap(s.requireSession(s.handlePersonalConnectionScoped)))
+		mux.Handle("/api/", wrap(s.requireSession(s.handleAPINotFound)))
+		mux.Handle("/assets/", wrap(http.HandlerFunc(s.handleAsset)))
+		mux.Handle("/", wrap(http.HandlerFunc(s.handleSPA)))
+	} else {
+		mux.Handle("/api/", wrap(s.requireSession(s.handleAPINotFound)))
+		mux.Handle("/assets/", wrap(s.requireSession(s.handleAsset)))
+		mux.Handle("/", wrap(s.requireSession(s.handleSPA)))
+	}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -128,6 +177,22 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 
 func (s *Server) requireSession(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if s.personalMode {
+			if s.personalAuth == "password" && !s.validPersonalSession(r) {
+				if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api" {
+					writeError(w, http.StatusUnauthorized, "authentication required")
+					return
+				}
+				http.Error(w, "authentication required", http.StatusUnauthorized)
+				return
+			}
+			if r.Method != http.MethodGet && r.Method != http.MethodHead && !personalCSRFOK(r) {
+				writeError(w, http.StatusForbidden, "missing X-Querion-UI header or cross-origin request rejected")
+				return
+			}
+			next(w, r)
+			return
+		}
 		c, err := r.Cookie("querion_ui")
 		if err != nil || subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.session)) != 1 {
 			if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api" {
@@ -265,7 +330,11 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 			if hasSecret {
 				p.Credentials.Password = ""
 			}
-			resp.Profiles = append(resp.Profiles, profileEntry{Profile: &p, HasInlineSecret: hasSecret})
+			entry := profileEntry{Profile: &p, HasInlineSecret: hasSecret}
+			if s.personalMode {
+				entry.AccessLevel = "full"
+			}
+			resp.Profiles = append(resp.Profiles, entry)
 		}
 	}
 	if s.control != nil {
@@ -583,14 +652,7 @@ func (s *Server) hostOK(r *http.Request) bool {
 	}
 }
 
-func isLoopbackHost(host string) bool {
-	switch host {
-	case "127.0.0.1", "localhost", "::1":
-		return true
-	default:
-		return false
-	}
-}
+func isLoopbackHost(host string) bool { return hostutil.IsLoopbackHost(host) }
 
 func randomToken() (string, error) {
 	var b [32]byte

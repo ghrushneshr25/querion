@@ -28,7 +28,7 @@ type Backend interface {
 }
 
 type Options struct {
-	Store     *store.Store
+	Store     store.ConfigStore
 	Backend   Backend
 	Version   string
 	DaemonErr error
@@ -60,7 +60,7 @@ const (
 
 type Model struct {
 	ctx     context.Context
-	store   *store.Store
+	store   store.ConfigStore
 	backend Backend
 	version string
 

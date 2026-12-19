@@ -120,3 +120,88 @@ func TestReadToolBlocksSelectForUpdate(t *testing.T) {
 		t.Fatal("expected error")
 	}
 }
+
+func TestSelectIntoIsBlockedAsDDL(t *testing.T) {
+	cases := []string{
+		"SELECT * INTO new_table FROM users",
+		"WITH ids AS (SELECT id FROM users) SELECT * INTO new_table FROM ids",
+	}
+	for _, sql := range cases {
+		class, err := ClassifySQL(sql)
+		if err != nil {
+			t.Fatalf("%q: %v", sql, err)
+		}
+		if class != ClassDDL {
+			t.Fatalf("%q: got %q want %q", sql, class, ClassDDL)
+		}
+		if err := CheckReadAllowed("p", false, sql); err == nil {
+			t.Fatalf("%q: expected read-only policy error", sql)
+		}
+	}
+	if err := CheckReadAllowed("p", false, "SELECT 'INTO' AS text"); err != nil {
+		t.Fatalf("quoted string should not be misclassified as SELECT INTO: %v", err)
+	}
+}
+
+func TestWithDMLDetectionHandlesWhitespaceAndComments(t *testing.T) {
+	cases := []string{
+		"WITH x AS (SELECT 1)\nUPDATE t SET a = 1 FROM x",
+		"WITH x AS (\tDELETE FROM t RETURNING *) SELECT * FROM x",
+		"WITH x AS (SELECT 1) /* comment */ INSERT INTO t SELECT * FROM x",
+		"WITH x AS (SELECT 1) MERGE INTO t USING x ON true WHEN MATCHED THEN NOTHING",
+	}
+	for _, sql := range cases {
+		class, err := ClassifySQL(sql)
+		if err != nil {
+			t.Fatalf("%q: %v", sql, err)
+		}
+		if class != ClassWrite {
+			t.Fatalf("%q: got %q want %q", sql, class, ClassWrite)
+		}
+		if err := CheckReadAllowed("p", true, sql); err == nil {
+			t.Fatalf("%q: expected read policy rejection", sql)
+		}
+	}
+}
+
+func TestForUpdateDetectionHandlesWhitespaceAndComments(t *testing.T) {
+	cases := []string{
+		"SELECT * FROM users FOR\nUPDATE",
+		"SELECT * FROM users FOR\tSHARE",
+		"SELECT * FROM users FOR /* lock */ UPDATE",
+		"SELECT * FROM users FOR NO\nKEY UPDATE",
+	}
+	for _, sql := range cases {
+		class, err := ClassifySQL(sql)
+		if err != nil {
+			t.Fatalf("%q: %v", sql, err)
+		}
+		if class != ClassWrite {
+			t.Fatalf("%q: got %q want %q", sql, class, ClassWrite)
+		}
+	}
+}
+
+func TestMultiStatementIgnoresPunctuationInCommentsAndQuotes(t *testing.T) {
+	allowed := []string{
+		"SELECT 1; -- trailing comment",
+		"SELECT ';' AS semi",
+		"SELECT $$; DROP TABLE x;$$ AS body",
+		"SELECT 1 /* ' */",
+	}
+	for _, sql := range allowed {
+		if _, err := ClassifySQL(sql); err != nil {
+			t.Fatalf("%q: unexpected error: %v", sql, err)
+		}
+	}
+	blocked := []string{
+		"SELECT 1 /* comment */; DROP TABLE x",
+		"SELECT $$semi;colon$$; DROP TABLE x",
+		"SELECT \"semi;colon\" FROM t; DROP TABLE x",
+	}
+	for _, sql := range blocked {
+		if _, err := ClassifySQL(sql); err == nil {
+			t.Fatalf("%q: expected multi-statement error", sql)
+		}
+	}
+}

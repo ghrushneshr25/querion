@@ -30,33 +30,70 @@ type snapshot struct {
 
 type runtime struct {
 	mu           sync.Mutex
-	cond         *sync.Cond
 	session      *Session
 	tunnelStop   func() error
 	initializing bool
 	initErr      error
+	initDone     chan struct{}
 	attempt      uint64
+	refs         int
+	retired      bool
+	drained      chan struct{}
+	closeOnce    sync.Once
 }
 
-func newRuntime() *runtime {
-	rt := &runtime{}
-	rt.cond = sync.NewCond(&rt.mu)
-	return rt
+func newRuntime() *runtime { return &runtime{} }
+
+func (rt *runtime) releaseLease() {
+	rt.mu.Lock()
+	if rt.refs > 0 {
+		rt.refs--
+	}
+	if rt.refs == 0 && rt.drained != nil {
+		close(rt.drained)
+		rt.drained = nil
+	}
+	rt.mu.Unlock()
+}
+
+func (rt *runtime) retire() {
+	rt.mu.Lock()
+	if rt.retired {
+		ch := rt.drained
+		rt.mu.Unlock()
+		if ch != nil {
+			<-ch
+		}
+		return
+	}
+	rt.retired = true
+	if rt.refs == 0 {
+		rt.mu.Unlock()
+		rt.close()
+		return
+	}
+	ch := make(chan struct{})
+	rt.drained = ch
+	rt.mu.Unlock()
+	<-ch
+	rt.close()
 }
 
 func (rt *runtime) close() {
-	rt.mu.Lock()
-	sess := rt.session
-	stop := rt.tunnelStop
-	rt.session = nil
-	rt.tunnelStop = nil
-	rt.mu.Unlock()
-	if sess != nil && sess.DB != nil {
-		sess.DB.Close()
-	}
-	if stop != nil {
-		_ = stop()
-	}
+	rt.closeOnce.Do(func() {
+		rt.mu.Lock()
+		sess := rt.session
+		stop := rt.tunnelStop
+		rt.session = nil
+		rt.tunnelStop = nil
+		rt.mu.Unlock()
+		if sess != nil && sess.DB != nil {
+			sess.DB.Close()
+		}
+		if stop != nil {
+			_ = stop()
+		}
+	})
 }
 
 func NewManager(ctx context.Context, configPath string) (*Manager, error) {
@@ -137,60 +174,137 @@ func (m *Manager) Profile(name string) (*config.Profile, bool) {
 	return &cp, true
 }
 
-// Acquire returns a session and a release that must be held through row consumption.
-func (m *Manager) Acquire(ctx context.Context, name string) (*Session, func(), error) {
+type unknownProfileFilterKey struct{}
+
+// WithUnknownProfileFilter limits the profile names reported in an
+// unknown-profile error. Commercial callers use it to keep ACL-hidden names
+// out of error messages.
+func WithUnknownProfileFilter(ctx context.Context, filter func([]string) []string) context.Context {
+	return context.WithValue(ctx, unknownProfileFilterKey{}, filter)
+}
+
+// ResolveProfile resolves a profile name (including single-profile omission)
+// and returns a copy of the profile metadata without connecting.
+func (m *Manager) ResolveProfile(ctx context.Context, name string) (*config.Profile, error) {
 	m.mu.RLock()
-	snap := m.snapshot
 	if m.closed {
 		m.mu.RUnlock()
-		return nil, nil, apperrors.New(apperrors.KindDatabase, name, "manager is closed")
+		return nil, apperrors.New(apperrors.KindDatabase, name, "manager is closed")
 	}
-	p, ok := snap.cfg.ProfileByName(name)
-	if !ok {
-		available := profileNames(snap.cfg)
-		m.mu.RUnlock()
-		return nil, nil, apperrors.New(apperrors.KindUnknownProfile, name, unknownProfileMessage(available))
-	}
-	rt, ok := snap.runtimes[runtimeKey(*p)]
-	if !ok {
-		available := profileNames(snap.cfg)
-		m.mu.RUnlock()
-		return nil, nil, apperrors.New(apperrors.KindUnknownProfile, name, unknownProfileMessage(available))
-	}
-	rt.mu.Lock()
-	for rt.initializing {
-		rt.cond.Wait()
-	}
-	if rt.session != nil {
-		sess := rt.session
-		rt.mu.Unlock()
-		return sess, m.mu.RUnlock, nil
-	}
-	rt.initializing = true
-	rt.attempt++
-	attempt := rt.attempt
-	rt.mu.Unlock()
+	snap := m.snapshot
+	m.mu.RUnlock()
+	return resolveProfileMeta(ctx, snap.cfg, name)
+}
 
-	sess, stop, err := m.connectProfile(ctx, name, snap.cfg)
-
-	rt.mu.Lock()
-	if attempt == rt.attempt {
-		rt.initializing = false
-		if err != nil {
-			rt.initErr = err
+func resolveProfileMeta(ctx context.Context, cfg *config.Config, name string) (*config.Profile, error) {
+	resolved := name
+	if resolved == "" {
+		if len(cfg.Profiles) == 1 {
+			resolved = cfg.Profiles[0].Name
 		} else {
-			rt.session = sess
-			rt.tunnelStop = stop
-			rt.initErr = nil
+			return nil, unknownProfileError(ctx, cfg, name)
 		}
 	}
-	rt.cond.Broadcast()
-	rt.mu.Unlock()
-	if err != nil {
-		m.mu.RUnlock()
-		return nil, nil, err
+	p, ok := cfg.ProfileByName(resolved)
+	if !ok {
+		return nil, unknownProfileError(ctx, cfg, name)
 	}
-	return sess, m.mu.RUnlock, nil
+	cp := *p
+	return &cp, nil
+}
+
+func unknownProfileError(ctx context.Context, cfg *config.Config, name string) error {
+	available := profileNames(cfg)
+	if filter, ok := ctx.Value(unknownProfileFilterKey{}).(func([]string) []string); ok && filter != nil {
+		available = filter(available)
+	}
+	return apperrors.New(apperrors.KindUnknownProfile, name, unknownProfileMessage(available))
+}
+
+// Acquire returns a session and a release that must be held through row consumption.
+func (m *Manager) Acquire(ctx context.Context, name string) (*Session, func(), error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		m.mu.RLock()
+		if m.closed {
+			m.mu.RUnlock()
+			return nil, nil, apperrors.New(apperrors.KindDatabase, name, "manager is closed")
+		}
+		snap := m.snapshot
+		p, err := resolveProfileMeta(ctx, snap.cfg, name)
+		if err != nil {
+			m.mu.RUnlock()
+			return nil, nil, err
+		}
+		resolvedName := p.Name
+		rt, ok := snap.runtimes[runtimeKey(*p)]
+		if !ok {
+			m.mu.RUnlock()
+			return nil, nil, unknownProfileError(ctx, snap.cfg, name)
+		}
+		rt.mu.Lock()
+		if rt.session != nil {
+			rt.refs++
+			sess := rt.session
+			rt.mu.Unlock()
+			m.mu.RUnlock()
+			return sess, rt.releaseLease, nil
+		}
+		if rt.initializing {
+			wait := rt.initDone
+			rt.mu.Unlock()
+			m.mu.RUnlock()
+			if wait == nil {
+				continue
+			}
+			select {
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			case <-wait:
+			}
+			continue
+		}
+		rt.initializing = true
+		rt.initDone = make(chan struct{})
+		rt.attempt++
+		attempt := rt.attempt
+		rt.refs++
+		rt.mu.Unlock()
+		m.mu.RUnlock()
+
+		sess, stop, err := m.connectProfile(ctx, resolvedName, snap.cfg)
+
+		rt.mu.Lock()
+		if attempt == rt.attempt {
+			rt.initializing = false
+			if err != nil {
+				rt.initErr = err
+			} else {
+				rt.session = sess
+				rt.tunnelStop = stop
+				rt.initErr = nil
+			}
+			if rt.initDone != nil {
+				close(rt.initDone)
+				rt.initDone = nil
+			}
+		}
+		if err != nil {
+			if rt.refs > 0 {
+				rt.refs--
+			}
+			if rt.refs == 0 && rt.drained != nil {
+				close(rt.drained)
+				rt.drained = nil
+			}
+			rt.mu.Unlock()
+			return nil, nil, err
+		}
+		rt.mu.Unlock()
+		return sess, rt.releaseLease, nil
+	}
 }
 
 // Session is a convenience for tests and callers that do not consume rows.
@@ -213,7 +327,14 @@ func (m *Manager) connectProfile(ctx context.Context, name string, cfg *config.C
 		return nil, nil, apperrors.New(apperrors.KindValidation, name, err.Error())
 	}
 
-	transport, err := registry.OpenTransport(m.lifeCtx, p.TransportSpec(), m.tunnel)
+	connectCtx, cancel := context.WithCancel(ctx)
+	stopLink := context.AfterFunc(m.lifeCtx, cancel)
+	defer func() {
+		stopLink()
+		cancel()
+	}()
+
+	transport, err := registry.OpenTransport(connectCtx, p.TransportSpec(), m.tunnel)
 	if err != nil {
 		return nil, nil, apperrors.New(apperrors.KindTunnel, name, err.Error())
 	}
@@ -251,7 +372,7 @@ func (m *Manager) connectProfile(ctx context.Context, name string, cfg *config.C
 	if transport.RemotePort != 0 {
 		authSpec.Options["port"] = transport.RemotePort
 	}
-	auth, err := registry.Authenticate(m.lifeCtx, authSpec, m.secrets.Fetch())
+	auth, err := registry.Authenticate(connectCtx, authSpec, m.secrets.Fetch())
 	if err != nil {
 		return fail(err)
 	}
@@ -278,7 +399,7 @@ func (m *Manager) connectProfile(ctx context.Context, name string, cfg *config.C
 		tlsServerName = transport.ServerName
 	}
 
-	database, err := eng.Connect(m.lifeCtx, registry.ConnectParams{
+	database, err := eng.Connect(connectCtx, registry.ConnectParams{
 		Profile:        name,
 		Host:           host,
 		Port:           port,
@@ -346,7 +467,7 @@ func (m *Manager) Reload(cfg *config.Config) (int, error) {
 
 		for name, rt := range old.runtimes {
 			if newRuntimes[name] != rt {
-				rt.close()
+				rt.retire()
 			}
 		}
 		return gen, nil
@@ -428,6 +549,7 @@ func unknownProfileMessage(names []string) string {
 }
 
 func (m *Manager) Close() error {
+	m.cancel()
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -437,23 +559,10 @@ func (m *Manager) Close() error {
 	old := m.snapshot
 	m.snapshot = &snapshot{cfg: &config.Config{}, runtimes: map[string]*runtime{}, generation: old.generation + 1}
 	m.mu.Unlock()
-	m.cancel()
-	var first error
 	for _, rt := range old.runtimes {
-		rt.mu.Lock()
-		sess := rt.session
-		stop := rt.tunnelStop
-		rt.mu.Unlock()
-		if sess != nil && sess.DB != nil {
-			sess.DB.Close()
-		}
-		if stop != nil {
-			if err := stop(); err != nil && first == nil {
-				first = err
-			}
-		}
+		rt.retire()
 	}
-	return first
+	return nil
 }
 
 func runtimeKey(p config.Profile) string {

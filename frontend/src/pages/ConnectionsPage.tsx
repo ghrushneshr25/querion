@@ -1,18 +1,23 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import ConnectionCard from "../components/ConnectionCard";
+import { useAuth } from "../auth/AuthContext";
 import BrandArtwork from "../components/BrandArtwork";
+import ConnectionCard from "../components/ConnectionCard";
+import { ForbiddenState } from "../components/States";
 import { useApp } from "../context";
 
 type View = "all" | "direct" | "ssm";
 
 export default function ConnectionsPage() {
   const { entries, testSaved, remove, notify, state } = useApp();
+  const { can, canEditConnection } = useAuth();
   const [filter, setFilter] = useState("");
   const [view, setView] = useState<View>("all");
   const [sort, setSort] = useState("name");
-  const [testing, setTesting] = useState<string | null>(null);
-  const [removing, setRemoving] = useState<string | null>(null);
+  const [testing, setTesting] = useState<Set<string>>(() => new Set());
+  const [removing, setRemoving] = useState<Set<string>>(() => new Set());
+  const canCreate = can("connection.manage");
+  const allowed = can("connection.read");
 
   const visible = useMemo(() => {
     const needle = filter.trim().toLowerCase();
@@ -45,7 +50,8 @@ export default function ConnectionsPage() {
   }, [entries, filter, sort, view]);
 
   async function onTest(id: string) {
-    setTesting(id);
+    if (!canEditConnection(id) || testing.has(id)) return;
+    setTesting((current) => new Set(current).add(id));
     try {
       const result = await testSaved(id);
       if (result.ok) {
@@ -56,36 +62,60 @@ export default function ConnectionsPage() {
     } catch (err) {
       notify(err instanceof Error ? err.message : "Connection test failed.", "error");
     } finally {
-      setTesting(null);
+      setTesting((current) => {
+        const next = new Set(current);
+        next.delete(id);
+        return next;
+      });
     }
   }
 
   async function onDelete(id: string, name: string) {
+    if (!canEditConnection(id) || removing.has(id)) return;
     if (!window.confirm(`Remove ${name}? This cannot be undone.`)) return;
-    setRemoving(id);
+    setRemoving((current) => new Set(current).add(id));
     try {
       await remove(id);
     } catch (err) {
       notify(err instanceof Error ? err.message : "Remove failed.", "error");
     } finally {
-      setRemoving(null);
+      setRemoving((current) => {
+        const next = new Set(current);
+        next.delete(id);
+        return next;
+      });
     }
   }
 
   const storeState = state?.store.state ?? "unknown";
+
+  if (!allowed) {
+    return (
+      <section className="page">
+        <ForbiddenState message="Viewing connections requires the connection.read scope." />
+      </section>
+    );
+  }
+
   return (
     <section className="page">
       <div className="page-intro">
         <div>
           <h2>Connection profiles</h2>
           <p>
-            {entries.length} configured · store {storeState} ·{" "}
+            {entries.length} accessible · store {storeState} ·{" "}
             {state?.daemon.ok ? "daemon online" : "daemon offline"}
           </p>
         </div>
-        <Link className="button primary" to="/connections/new">
-          New connection
-        </Link>
+        {canCreate ? (
+          <Link className="button primary" to="/connections/new">
+            New connection
+          </Link>
+        ) : (
+          <span className="muted small">
+            Creating connections requires the connection.manage capability.
+          </span>
+        )}
       </div>
 
       <div className="toolbar">
@@ -126,14 +156,17 @@ export default function ConnectionsPage() {
       {entries.length === 0 ? (
         <div className="empty-state empty-state-branded">
           <BrandArtwork />
-          <h3>No connections yet</h3>
+          <h3>No connections available</h3>
           <p>
-            Add your first PostgreSQL profile. Querion validates it through the
-            daemon before saving.
+            {canCreate
+              ? "Add your first PostgreSQL profile. Querion validates it through the daemon before saving."
+              : "You do not have access to any connections yet. Ask an administrator to grant read, write, or full access."}
           </p>
-          <Link className="button primary" to="/connections/new">
-            Create a connection
-          </Link>
+          {canCreate ? (
+            <Link className="button primary" to="/connections/new">
+              Create a connection
+            </Link>
+          ) : null}
         </div>
       ) : visible.length === 0 ? (
         <div className="empty-state">
@@ -146,12 +179,14 @@ export default function ConnectionsPage() {
             <ConnectionCard
               key={entry.profile.id}
               entry={entry}
-              testing={testing === entry.profile.id}
+              testing={testing.has(entry.profile.id ?? "")}
+              removing={removing.has(entry.profile.id ?? "")}
+              canManage={canEditConnection(entry.profile.id ?? "")}
               onTest={() => void onTest(entry.profile.id!)}
               onDelete={() => void onDelete(entry.profile.id!, entry.profile.name)}
             />
           ))}
-          {removing ? <p className="sr-only">Removing connection…</p> : null}
+          {removing.size > 0 ? <p className="sr-only">Removing connection…</p> : null}
         </div>
       )}
     </section>

@@ -7,6 +7,7 @@ import (
 	"github.com/databahn/querion/internal/apperrors"
 	"github.com/databahn/querion/internal/control"
 	"github.com/databahn/querion/internal/db"
+	"github.com/databahn/querion/internal/platform"
 	"github.com/databahn/querion/internal/tools"
 	"github.com/databahn/querion/internal/version"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -48,22 +49,43 @@ func NewServer(manager *db.Manager) *sdkmcp.Server {
 
 	addTool(server, &sdkmcp.Tool{
 		Name:        "list_profiles",
-		Description: "List configured connection profiles and the current configuration generation. Never returns secrets.",
-	}, func(_ context.Context, _ struct{}) (*ListProfilesOutput, error) {
+		Description: "List connection profiles accessible to the caller with the current configuration generation, effective access level, and enabled state. Never returns secrets.",
+	}, func(ctx context.Context, _ struct{}) (*ListProfilesOutput, error) {
 		state := manager.StoreState()
 		if state == "locked" || state == "corrupt" {
 			return nil, apperrors.New(apperrors.KindValidation, "", "connection store is "+state+"; fix access or restore a backup")
 		}
+		app, actor, accessible, err := tools.AuthorizeListProfiles(ctx)
+		if err != nil {
+			return nil, err
+		}
+		hasActor := app != nil
+		allowed := map[string]bool{}
+		for _, id := range accessible {
+			allowed[id] = true
+		}
 		out := &ListProfilesOutput{Generation: manager.Generation(), StoreState: state}
 		for _, p := range manager.Profiles() {
-			out.Profiles = append(out.Profiles, control.ProfileInfo{
+			if hasActor && accessible != nil && !allowed[p.ID] {
+				continue
+			}
+			info := control.ProfileInfo{
 				ID:          p.ID,
 				Name:        p.Name,
 				Engine:      p.EngineName(),
 				Database:    p.Connection.Database,
 				AllowWrites: p.AllowWrites,
 				MaxRows:     p.MaxRows,
-			})
+				AccessLevel: "full",
+				Enabled:     true,
+			}
+			if hasActor {
+				if level, err := app.ResolveConnectionAccess(ctx, actor, p.ID); err == nil {
+					info.AccessLevel = string(level)
+				}
+				info.Enabled = app.S.EnabledConnection(ctx, p.ID)
+			}
+			out.Profiles = append(out.Profiles, info)
 		}
 		return out, nil
 	})
@@ -81,6 +103,7 @@ func addTool[In, Out any](server *sdkmcp.Server, tool *sdkmcp.Tool, handle func(
 	sdkmcp.AddTool(server, tool, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in In) (*sdkmcp.CallToolResult, Out, error) {
 		out, err := handle(ctx, in)
 		if err != nil {
+			platform.MarkRequestOutcome(ctx, "failure", "tool_error", err.Error())
 			var zero Out
 			return nil, zero, err
 		}

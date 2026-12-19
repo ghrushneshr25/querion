@@ -6,6 +6,7 @@ import (
 
 	"github.com/databahn/querion/internal/apperrors"
 	"github.com/databahn/querion/internal/db"
+	"github.com/databahn/querion/internal/platform"
 )
 
 type SchemaService struct {
@@ -23,15 +24,27 @@ type ListSchemasOutput struct {
 func (s *SchemaService) ListSchemas(ctx context.Context, in ListSchemasInput) (*ListSchemasOutput, error) {
 	ctx, cancel := callContext(ctx)
 	defer cancel()
-	sess, release, err := s.DB.Acquire(ctx, in.Profile)
+	ctx, profile, err := prepareToolProfile(ctx, s.DB, in.Profile)
 	if err != nil {
+		return nil, err
+	}
+	connID := profileConnectionID(profile)
+	pe, err := authorizeAndStart(ctx, connID, profile.Name, profile.Connection.Database, "schema:list_schemas", "list_schemas", platform.CapConnectionExecuteRead, profile.AllowWrites)
+	if err != nil {
+		return nil, err
+	}
+	sess, release, err := s.DB.Acquire(ctx, profile.Name)
+	if err != nil {
+		pe.finish(ctx, execFailureStatus(ctx), nil, nil, "connection_error", err.Error())
 		return nil, err
 	}
 	defer release()
 	schemas, err := sess.Engine.Dialect.ListSchemas(ctx, sess.DB)
 	if err != nil {
-		return nil, apperrors.New(apperrors.KindDatabase, in.Profile, err.Error())
+		pe.finish(ctx, execFailureStatus(ctx), nil, nil, "database_error", err.Error())
+		return nil, apperrors.New(apperrors.KindDatabase, profile.Name, err.Error())
 	}
+	pe.finish(ctx, "success", nil, nil, "", "")
 	return &ListSchemasOutput{Schemas: schemas}, nil
 }
 
@@ -47,8 +60,18 @@ type ListTablesOutput struct {
 func (s *SchemaService) ListTables(ctx context.Context, in ListTablesInput) (*ListTablesOutput, error) {
 	ctx, cancel := callContext(ctx)
 	defer cancel()
-	sess, release, err := s.DB.Acquire(ctx, in.Profile)
+	ctx, profile, err := prepareToolProfile(ctx, s.DB, in.Profile)
 	if err != nil {
+		return nil, err
+	}
+	connID := profileConnectionID(profile)
+	pe, err := authorizeAndStart(ctx, connID, profile.Name, profile.Connection.Database, "schema:list_tables", "list_tables", platform.CapConnectionExecuteRead, profile.AllowWrites)
+	if err != nil {
+		return nil, err
+	}
+	sess, release, err := s.DB.Acquire(ctx, profile.Name)
+	if err != nil {
+		pe.finish(ctx, execFailureStatus(ctx), nil, nil, "connection_error", err.Error())
 		return nil, err
 	}
 	defer release()
@@ -58,15 +81,17 @@ func (s *SchemaService) ListTables(ctx context.Context, in ListTablesInput) (*Li
 	}
 	tables, err := sess.Engine.Dialect.ListTables(ctx, sess.DB, schema)
 	if err != nil {
-		return nil, apperrors.New(apperrors.KindDatabase, in.Profile, err.Error())
+		pe.finish(ctx, execFailureStatus(ctx), nil, nil, "database_error", err.Error())
+		return nil, apperrors.New(apperrors.KindDatabase, profile.Name, err.Error())
 	}
+	pe.finish(ctx, "success", nil, nil, "", "")
 	return &ListTablesOutput{Tables: tables}, nil
 }
 
 type DescribeTableInput struct {
-	Profile string `json:"profile"`
-	Schema  string `json:"schema"`
-	Table   string `json:"table"`
+	Profile string `json:"profile" jsonschema:"Connection profile name (may be omitted when exactly one profile is configured)"`
+	Schema  string `json:"schema" jsonschema:"Schema name (defaults to the connection's default schema, usually public)"`
+	Table   string `json:"table" jsonschema:"Table name to describe"`
 }
 
 type ColumnDesc struct {
@@ -88,8 +113,18 @@ func (s *SchemaService) DescribeTable(ctx context.Context, in DescribeTableInput
 	}
 	ctx, cancel := callContext(ctx)
 	defer cancel()
-	sess, release, err := s.DB.Acquire(ctx, in.Profile)
+	ctx, profile, err := prepareToolProfile(ctx, s.DB, in.Profile)
 	if err != nil {
+		return nil, err
+	}
+	connID := profileConnectionID(profile)
+	pe, err := authorizeAndStart(ctx, connID, profile.Name, profile.Connection.Database, "schema:describe_table", "describe_table "+in.Table, platform.CapConnectionExecuteRead, profile.AllowWrites)
+	if err != nil {
+		return nil, err
+	}
+	sess, release, err := s.DB.Acquire(ctx, profile.Name)
+	if err != nil {
+		pe.finish(ctx, execFailureStatus(ctx), nil, nil, "connection_error", err.Error())
 		return nil, err
 	}
 	defer release()
@@ -97,14 +132,16 @@ func (s *SchemaService) DescribeTable(ctx context.Context, in DescribeTableInput
 	if schema == "" {
 		schema = sess.Engine.Dialect.DefaultSchema()
 	}
-
 	cols, err := sess.Engine.Dialect.DescribeTable(ctx, sess.DB, schema, in.Table)
 	if err != nil {
-		return nil, apperrors.New(apperrors.KindDatabase, in.Profile, err.Error())
+		pe.finish(ctx, execFailureStatus(ctx), nil, nil, "database_error", err.Error())
+		return nil, apperrors.New(apperrors.KindDatabase, profile.Name, err.Error())
 	}
 	if len(cols) == 0 {
-		return nil, apperrors.New(apperrors.KindValidation, in.Profile, fmt.Sprintf("table %s.%s not found or not visible", schema, in.Table))
+		pe.finish(ctx, "failure", nil, nil, "not_found", "table not found or not visible")
+		return nil, apperrors.New(apperrors.KindValidation, profile.Name, fmt.Sprintf("table %s.%s not found or not visible", schema, in.Table))
 	}
+	pe.finish(ctx, "success", nil, nil, "", "")
 	out := &DescribeTableOutput{Schema: schema, Table: in.Table}
 	for _, c := range cols {
 		out.Columns = append(out.Columns, ColumnDesc{

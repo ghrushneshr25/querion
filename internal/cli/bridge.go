@@ -12,7 +12,6 @@ import (
 
 	"github.com/databahn/querion/internal/control"
 	"github.com/databahn/querion/internal/server"
-	"github.com/databahn/querion/internal/tokens"
 	"github.com/databahn/querion/internal/version"
 )
 
@@ -38,12 +37,14 @@ func ensureDaemonHealth(ctx context.Context) error {
 			return nil
 		}
 	}
-	if st, err := openStore(); err == nil {
-		if snap, err := st.Load(); err == nil {
+	if st, closeStore, err := openStore(); err == nil {
+		if snap, loadErr := st.Load(); loadErr == nil {
 			if err := server.PreflightEnv(snap.Config); err != nil {
+				closeStore()
 				return err
 			}
 		}
+		closeStore()
 	}
 	exe, err := executable()
 	if err != nil {
@@ -112,13 +113,13 @@ func (b *bridge) connect() (*sdkmcp.ClientSession, error) {
 	if err != nil {
 		return nil, err
 	}
-	tk, err := tokens.Load()
+	token, err := resolveMCPCredential("querion connect")
 	if err != nil {
 		return nil, err
 	}
 	transport := &http.Transport{Proxy: nil}
 	httpClient := &http.Client{
-		Transport: bearerTransport{base: transport, token: tk.MCP},
+		Transport: bearerTransport{base: transport, token: token},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -175,6 +176,7 @@ func runBridge(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = sess.Close() }()
 	// Prove the upstream tool list before publishing the stdio surface.
 	if _, err := sess.ListTools(ctx, nil); err != nil {
 		return fmt.Errorf("list backend tools: %w", err)
