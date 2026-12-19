@@ -518,44 +518,74 @@ func (a *App) SetConnectionGrants(ctx context.Context, connectionID string, gran
 	return tx.Commit(ctx)
 }
 
-// ResolveConnectionAccess returns the actor's highest connection ACL level.
-// Admin (wildcard * scope) has implicit full access.
-func (a *App) ResolveConnectionAccess(ctx context.Context, actor Actor, connectionID string) (AccessLevel, error) {
-	if actor.IsAdmin() {
-		return AccessFull, nil
-	}
-	if actor.Type == ActorAnonymous {
-		return AccessNone, nil
-	}
+func connectionPrincipal(actor Actor) (string, []string) {
 	ptype := "user"
-	var candidates []string
-	candidates = append(candidates, actor.Subject)
+	if actor.Type == ActorServiceAccount {
+		ptype = "service_account"
+	}
+	candidates := []string{actor.Subject}
 	if actor.Username != "" {
 		candidates = append(candidates, actor.Username)
 	}
 	if actor.ClientID != "" {
 		candidates = append(candidates, actor.ClientID)
 	}
-	if actor.Type == ActorServiceAccount {
-		ptype = "service_account"
-	}
-	rows, err := a.S.Pool.Query(ctx, `SELECT access_level FROM connection_access
-		WHERE connection_id=$1 AND principal_type=$2 AND principal_id = ANY($3)`, connectionID, ptype, candidates)
+	return ptype, candidates
+}
+
+// ResolveConnectionAccess returns the actor's highest connection ACL level.
+// Admin (wildcard * scope) has implicit full access.
+func (a *App) ResolveConnectionAccess(ctx context.Context, actor Actor, connectionID string) (AccessLevel, error) {
+	levels, err := a.ResolveConnectionAccessBatch(ctx, actor, []string{connectionID})
 	if err != nil {
 		return AccessNone, err
 	}
-	defer rows.Close()
-	best := AccessNone
-	for rows.Next() {
-		var lvl string
-		if err := rows.Scan(&lvl); err != nil {
-			return AccessNone, err
+	return levels[connectionID], nil
+}
+
+// ResolveConnectionAccessBatch resolves the actor's highest ACL level for each
+// connection in one query. Missing IDs map to AccessNone.
+func (a *App) ResolveConnectionAccessBatch(ctx context.Context, actor Actor, connectionIDs []string) (map[string]AccessLevel, error) {
+	out := make(map[string]AccessLevel, len(connectionIDs))
+	for _, id := range connectionIDs {
+		out[id] = AccessNone
+	}
+	if len(connectionIDs) == 0 {
+		return out, nil
+	}
+	if actor.IsAdmin() {
+		for _, id := range connectionIDs {
+			out[id] = AccessFull
 		}
-		if parsed, ok := ParseAccessLevel(lvl); ok && parsed.AtLeast(best) {
-			best = parsed
+		return out, nil
+	}
+	if actor.Type == ActorAnonymous {
+		return out, nil
+	}
+	ptype, candidates := connectionPrincipal(actor)
+	rows, err := a.S.Pool.Query(ctx, `SELECT connection_id, access_level FROM connection_access
+		WHERE connection_id = ANY($1) AND principal_type=$2 AND principal_id = ANY($3)`, connectionIDs, ptype, candidates)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, lvl string
+		if err := rows.Scan(&id, &lvl); err != nil {
+			return nil, err
+		}
+		parsed, ok := ParseAccessLevel(lvl)
+		if !ok {
+			continue
+		}
+		if parsed.AtLeast(out[id]) {
+			out[id] = parsed
 		}
 	}
-	return best, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // AuthorizeConnection checks scopes + ACL + enabled/write policy.
@@ -573,17 +603,7 @@ func (a *App) AccessibleConnectionIDs(ctx context.Context, actor Actor) ([]strin
 	if actor.IsAdmin() {
 		return nil, nil
 	}
-	ptype := "user"
-	if actor.Type == ActorServiceAccount {
-		ptype = "service_account"
-	}
-	candidates := []string{actor.Subject}
-	if actor.Username != "" {
-		candidates = append(candidates, actor.Username)
-	}
-	if actor.ClientID != "" {
-		candidates = append(candidates, actor.ClientID)
-	}
+	ptype, candidates := connectionPrincipal(actor)
 	rows, err := a.S.Pool.Query(ctx, `SELECT DISTINCT connection_id FROM connection_access
 		WHERE principal_type=$1 AND principal_id = ANY($2) AND access_level IN ('read','write','full')`, ptype, candidates)
 	if err != nil {

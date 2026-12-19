@@ -93,6 +93,47 @@ func TestAuthorizerScopesAndACL(t *testing.T) {
 	}
 }
 
+func TestResolveConnectionAccessBatchFastPaths(t *testing.T) {
+	app := &App{}
+	admin := Actor{Type: ActorUser, Roles: []string{"admin"}, Scopes: map[string]bool{"*": true}}
+	levels, err := app.ResolveConnectionAccessBatch(context.Background(), admin, []string{"c1", "c2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if levels["c1"] != AccessFull || levels["c2"] != AccessFull {
+		t.Fatalf("admin levels = %+v", levels)
+	}
+	anon := Actor{Type: ActorAnonymous}
+	levels, err = app.ResolveConnectionAccessBatch(context.Background(), anon, []string{"c1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if levels["c1"] != AccessNone {
+		t.Fatalf("anonymous level = %q", levels["c1"])
+	}
+	empty, err := app.ResolveConnectionAccessBatch(context.Background(), admin, nil)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("empty batch = %v, %v", empty, err)
+	}
+}
+
+type sqlStateError struct{}
+
+func (sqlStateError) Error() string    { return "boom" }
+func (sqlStateError) SQLState() string { return "08006" }
+
+func TestClientErrorMessage(t *testing.T) {
+	if got := clientErrorMessage(sqlStateError{}, "internal error"); got != "internal error" {
+		t.Fatalf("sqlstate message = %q", got)
+	}
+	if got := clientErrorMessage(fmt.Errorf("dial tcp 127.0.0.1:5432: connect: connection refused"), "internal error"); got != "internal error" {
+		t.Fatalf("network message = %q", got)
+	}
+	if got := clientErrorMessage(fmt.Errorf("role already exists"), "internal error"); got != "role already exists" {
+		t.Fatalf("validation message = %q", got)
+	}
+}
+
 func TestExtractRolesClaims(t *testing.T) {
 	cfg := OIDCClientConfig{}
 	claims := jwt.MapClaims{

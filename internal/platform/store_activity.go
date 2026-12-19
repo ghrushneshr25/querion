@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 )
 
 type AuthMeta struct {
@@ -566,6 +566,12 @@ func (a *App) ListAudit(ctx context.Context, f RequestFilter) (Page[AuditEvent],
 func (a *App) Overview(ctx context.Context, f RequestFilter, accessible []string) (Overview, error) {
 	f.normalize()
 	ov := Overview{RecentActivity: []map[string]any{}}
+	settings, err := a.GetSettings(ctx)
+	if err != nil {
+		return Overview{}, fmt.Errorf("load settings: %w", err)
+	}
+	threshold := settings.SlowQueryThresholdMS
+
 	scope := ""
 	args := []any{*f.From, *f.To}
 	if accessible != nil {
@@ -576,19 +582,17 @@ func (a *App) Overview(ctx context.Context, f RequestFilter, accessible []string
 			scope = fmt.Sprintf(" AND (connection_id IS NULL OR connection_id = ANY($%d))", len(args))
 		}
 	}
-	_ = a.S.Pool.QueryRow(ctx, `SELECT count(*),
+	if err := a.S.Pool.QueryRow(ctx, `SELECT count(*),
 		count(*) FILTER (WHERE status IN ('failure','cancelled')),
 		count(*) FILTER (WHERE status='denied')
-		FROM requests WHERE started_at >= $1 AND started_at <= $2`+scope, args...).Scan(&ov.TotalRequests, &ov.FailedRequests, &ov.DeniedOperations)
-	var settings Settings
-	settings, _ = a.GetSettings(ctx)
-	threshold := settings.SlowQueryThresholdMS
-	execArgs := append([]any{}, args...)
-	thresholdPos := len(execArgs) + 1
-	execArgs = append(execArgs, threshold)
+		FROM requests WHERE started_at >= $1 AND started_at <= $2`+scope, args...).
+		Scan(&ov.TotalRequests, &ov.FailedRequests, &ov.DeniedOperations); err != nil {
+		return Overview{}, fmt.Errorf("request overview: %w", err)
+	}
+
+	execArgs := []any{*f.From, *f.To, threshold}
 	execScope := ""
 	if accessible != nil {
-		execScope = fmt.Sprintf(" AND (connection_id = ANY($%d))", 3)
 		if len(accessible) == 0 {
 			execScope = " AND false"
 		} else {
@@ -596,22 +600,33 @@ func (a *App) Overview(ctx context.Context, f RequestFilter, accessible []string
 			execScope = fmt.Sprintf(" AND connection_id = ANY($%d)", len(execArgs))
 		}
 	}
-	_ = a.S.Pool.QueryRow(ctx, fmt.Sprintf(`SELECT count(*),
+	if err := a.S.Pool.QueryRow(ctx, `SELECT count(*),
 		count(*) FILTER (WHERE status IN ('failure','timeout','cancelled')),
-		count(*) FILTER (WHERE duration_ms >= $%d)
-		FROM query_executions WHERE started_at >= $1 AND started_at <= $2%s`, thresholdPos, execScope), execArgs...).
-		Scan(&ov.TotalExecutions, &ov.FailedExecutions, &ov.SlowQueries)
-	_ = a.S.Pool.QueryRow(ctx, `SELECT count(DISTINCT subject) FROM requests WHERE actor_type='user' AND started_at >= $1 AND started_at <= $2`, *f.From, *f.To).Scan(&ov.ActiveUsers)
-	_ = a.S.Pool.QueryRow(ctx, `SELECT count(DISTINCT subject) FROM requests WHERE actor_type='service_account' AND started_at >= $1 AND started_at <= $2`, *f.From, *f.To).Scan(&ov.ActiveServiceAccounts)
+		count(*) FILTER (WHERE duration_ms >= $3)
+		FROM query_executions WHERE started_at >= $1 AND started_at <= $2`+execScope, execArgs...).
+		Scan(&ov.TotalExecutions, &ov.FailedExecutions, &ov.SlowQueries); err != nil {
+		return Overview{}, fmt.Errorf("execution overview: %w", err)
+	}
+	if err := a.S.Pool.QueryRow(ctx, `SELECT count(DISTINCT subject) FROM requests WHERE actor_type='user' AND started_at >= $1 AND started_at <= $2`, *f.From, *f.To).Scan(&ov.ActiveUsers); err != nil {
+		return Overview{}, fmt.Errorf("active users: %w", err)
+	}
+	if err := a.S.Pool.QueryRow(ctx, `SELECT count(DISTINCT subject) FROM requests WHERE actor_type='service_account' AND started_at >= $1 AND started_at <= $2`, *f.From, *f.To).Scan(&ov.ActiveServiceAccounts); err != nil {
+		return Overview{}, fmt.Errorf("active service accounts: %w", err)
+	}
 	if accessible == nil {
-		_ = a.S.Pool.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE enabled=false) FROM connection_profiles`).Scan(&ov.TotalConnections, &ov.UnhealthyConnections)
-	} else if len(accessible) == 0 {
-		ov.TotalConnections = 0
-	} else {
-		_ = a.S.Pool.QueryRow(ctx, `SELECT count(*) FROM connection_profiles WHERE id = ANY($1)`, accessible).Scan(&ov.TotalConnections)
+		if err := a.S.Pool.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE enabled=false) FROM connection_profiles`).Scan(&ov.TotalConnections, &ov.UnhealthyConnections); err != nil {
+			return Overview{}, fmt.Errorf("connection overview: %w", err)
+		}
+	} else if len(accessible) > 0 {
+		if err := a.S.Pool.QueryRow(ctx, `SELECT count(*) FROM connection_profiles WHERE id = ANY($1)`, accessible).Scan(&ov.TotalConnections); err != nil {
+			return Overview{}, fmt.Errorf("connection overview: %w", err)
+		}
 	}
 	ov.UnknownConnections = ov.TotalConnections - ov.HealthyConnections - ov.UnhealthyConnections
-	page, _ := a.ListRequests(ctx, RequestFilter{From: f.From, To: f.To, Limit: 10, AccessibleIDs: accessible})
+	page, err := a.ListRequests(ctx, RequestFilter{From: f.From, To: f.To, Limit: 10, AccessibleIDs: accessible})
+	if err != nil {
+		return Overview{}, fmt.Errorf("recent activity: %w", err)
+	}
 	for _, r := range page.Items {
 		ov.RecentActivity = append(ov.RecentActivity, map[string]any{
 			"type": "request", "id": r.RequestID, "operation": r.Operation, "status": r.Status,
@@ -718,12 +733,14 @@ func (a *App) RunRetention(ctx context.Context) (RetentionResult, error) {
 	if err != nil {
 		return res, err
 	}
-	_ = a.AppendAudit(ctx, AuditEvent{
+	if err := a.AppendAudit(ctx, AuditEvent{
 		EventType: "administrative", Operation: "retention.run", Status: "success", Protocol: "system",
 		ActorType: "service_account", Subject: "system:retention", ClientID: "querion",
 		Metadata: json.RawMessage(fmt.Sprintf(`{"deleted_requests":%d,"deleted_executions":%d,"deleted_audit_events":%d,"batches":%d}`,
 			res.DeletedRequests, res.DeletedExecutions, res.DeletedAudit, res.Batches)),
-	})
+	}); err != nil {
+		log.Printf("retention audit: %v", err)
+	}
 	return res, nil
 }
 
@@ -733,5 +750,3 @@ func sanitizeError(s string) string {
 	}
 	return s
 }
-
-var _ = pgx.ErrNoRows

@@ -68,7 +68,7 @@ func (d *Daemon) handlePreview(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		d.manager.SetStoreState(storeStateOf(err))
 		d.setReloadError(err)
-		writeError(w, http.StatusConflict, "store", err.Error())
+		writeError(w, http.StatusConflict, "store", "store is unavailable")
 		return
 	}
 	diff, _ := compareProfiles(d.manager.Profiles(), snap.Config.Profiles)
@@ -89,7 +89,7 @@ func (d *Daemon) handleApply(w http.ResponseWriter, r *http.Request) {
 		StoreRevision string `json:"store_revision"`
 		PreviewHash   string `json:"preview_hash"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeControlJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "request", "invalid reload request")
 		return
 	}
@@ -101,7 +101,7 @@ func (d *Daemon) handleApply(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		d.logError("store", err)
 		d.manager.SetStoreState(storeStateOf(err))
-		writeError(w, http.StatusConflict, "store", err.Error())
+		writeError(w, http.StatusConflict, "store", "store is unavailable")
 		return
 	}
 	if req.StoreRevision != snap.Revision {
@@ -133,7 +133,7 @@ func (d *Daemon) handleTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req control.TestRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeControlJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "request", "invalid test request")
 		return
 	}
@@ -166,7 +166,7 @@ func (d *Daemon) handleDatabases(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req control.TestRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeControlJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "request", "invalid database list request")
 		return
 	}
@@ -220,7 +220,7 @@ func (d *Daemon) handleTokenRotate(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		d.logError("tokens", err)
-		writeError(w, http.StatusInternalServerError, "tokens", err.Error())
+		writeError(w, http.StatusInternalServerError, "tokens", "token rotation failed")
 		return
 	}
 	d.mu.Lock()
@@ -232,8 +232,15 @@ func (d *Daemon) handleTokenRotate(w http.ResponseWriter, r *http.Request) {
 	if d.platformUI != nil {
 		d.platformUI.SetControlToken(tk.Admin)
 	}
-	_ = d.writeDescriptor()
+	if err := d.writeDescriptor(); err != nil {
+		d.logError("descriptor", err)
+	}
 	writeJSON(w, http.StatusOK, control.TokenRotateResult{TokenGeneration: tk.Generation})
+}
+
+func decodeControlJSON(w http.ResponseWriter, r *http.Request, out any) error {
+	defer r.Body.Close()
+	return json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(out)
 }
 
 func (d *Daemon) handleShutdown(w http.ResponseWriter, r *http.Request) {
