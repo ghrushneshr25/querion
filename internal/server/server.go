@@ -30,6 +30,7 @@ import (
 	"github.com/databahn/querion/internal/store"
 	"github.com/databahn/querion/internal/tokens"
 	"github.com/databahn/querion/internal/version"
+	"github.com/databahn/querion/internal/webui"
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -41,6 +42,9 @@ type Options struct {
 	Store   *store.Store
 	Tokens  *tokens.Set
 	Logger  *log.Logger
+	// UI mounts the embedded web dashboard on the same listener as the daemon.
+	// It is disabled unless explicitly requested.
+	UI bool
 	// Secrets and Tunnel override the default AWS secret resolver and SSM
 	// tunnel runner. They exist for integration tests and embedding.
 	Secrets *secrets.Resolver
@@ -54,6 +58,7 @@ type Daemon struct {
 	tokens         tokens.Set
 	instance       string
 	nonce          string
+	host           string
 	url            string
 	port           int
 	started        time.Time
@@ -61,6 +66,7 @@ type Daemon struct {
 	lastReloadErr  string
 	server         *http.Server
 	listener       net.Listener
+	ui             *webui.Server
 	lock           *startLock
 	descriptorPath string
 	logger         *log.Logger
@@ -100,8 +106,16 @@ func New(opts Options) (*Daemon, error) {
 	if opts.Addr == "" {
 		opts.Addr = "127.0.0.1:0"
 	}
-	if host, _, err := net.SplitHostPort(opts.Addr); err != nil || host != "127.0.0.1" {
-		return nil, fmt.Errorf("daemon address must bind 127.0.0.1, got %q", opts.Addr)
+	bindHost, _, err := net.SplitHostPort(opts.Addr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid daemon address %q: %w", opts.Addr, err)
+	}
+	bindHost = strings.Trim(bindHost, "[]")
+	if !validBindHost(bindHost) {
+		return nil, fmt.Errorf("daemon address must bind localhost or all interfaces (0.0.0.0 / ::), got %q", opts.Addr)
+	}
+	if bindHost == "" {
+		bindHost = "0.0.0.0"
 	}
 	if opts.Logger == nil {
 		opts.Logger = log.New(os.Stderr, "querion: ", log.LstdFlags)
@@ -154,13 +168,15 @@ func New(opts Options) (*Daemon, error) {
 		return nil, err
 	}
 	port := listener.Addr().(*net.TCPAddr).Port
+	controlURL := "http://" + net.JoinHostPort(controlHost(bindHost), fmt.Sprint(port))
 	d := &Daemon{
 		store:          opts.Store,
 		manager:        mgr,
 		tokens:         tk,
 		instance:       randomHex(16),
 		nonce:          randomHex(16),
-		url:            fmt.Sprintf("http://127.0.0.1:%d", port),
+		host:           bindHost,
+		url:            controlURL,
 		port:           port,
 		started:        time.Now().UTC(),
 		version:        opts.Version,
@@ -172,6 +188,17 @@ func New(opts Options) (*Daemon, error) {
 		book:           book,
 		secrets:        opts.Secrets,
 		tunnel:         opts.Tunnel,
+	}
+	if opts.UI {
+		uiSrv, uiErr := webui.New(opts.Store, control.New(d.url, tk.Admin))
+		if uiErr != nil {
+			_ = listener.Close()
+			mgr.Close()
+			lock.release()
+			return nil, uiErr
+		}
+		uiSrv.SetAddress(d.host, fmt.Sprint(port))
+		d.ui = uiSrv
 	}
 	d.server = &http.Server{
 		Handler:           d.buildHandler(),
@@ -200,6 +227,55 @@ func randomHex(n int) string {
 }
 
 func (d *Daemon) URL() string { return d.url }
+
+// UIEnabled reports whether the embedded web dashboard is mounted.
+func (d *Daemon) UIEnabled() bool { return d.ui != nil }
+
+// UILoginToken returns the one-time dashboard login token when UI is enabled.
+func (d *Daemon) UILoginToken() string {
+	if d.ui == nil {
+		return ""
+	}
+	return d.ui.LoginToken()
+}
+
+// ListenerAddr returns the actual address the daemon bound.
+func (d *Daemon) ListenerAddr() net.Addr { return d.listener.Addr() }
+
+// BindHost returns the host the daemon bound, with wildcard hosts normalized.
+func (d *Daemon) BindHost() string { return d.host }
+
+// Port returns the actual listening port.
+func (d *Daemon) Port() int { return d.port }
+
+func validBindHost(host string) bool {
+	switch host {
+	case "", "127.0.0.1", "localhost", "::1", "0.0.0.0", "::":
+		return true
+	default:
+		return false
+	}
+}
+
+func controlHost(bindHost string) string {
+	switch bindHost {
+	case "", "0.0.0.0":
+		return "127.0.0.1"
+	case "::":
+		return "::1"
+	default:
+		return bindHost
+	}
+}
+
+func isLoopbackHost(host string) bool {
+	switch host {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	default:
+		return false
+	}
+}
 
 func (d *Daemon) Run(ctx context.Context) error {
 	errCh := make(chan error, 1)
@@ -266,6 +342,9 @@ func (d *Daemon) buildHandler() http.Handler {
 	mux.Handle("/databases", d.protect(d.verifier(false), http.HandlerFunc(d.handleDatabases)))
 	mux.Handle("/token/rotate", d.protect(d.verifier(false), http.HandlerFunc(d.handleTokenRotate)))
 	mux.Handle("/shutdown", d.protect(d.verifier(false), http.HandlerFunc(d.handleShutdown)))
+	if d.ui != nil {
+		d.ui.Register(mux)
+	}
 	return http.NewCrossOriginProtection().Handler(mux)
 }
 
@@ -319,11 +398,11 @@ func (d *Daemon) hostOK(r *http.Request) bool {
 	if port != fmt.Sprint(d.port) {
 		return false
 	}
-	switch host {
-	case "127.0.0.1", "localhost", "::1":
+	switch d.host {
+	case "0.0.0.0", "::":
 		return true
 	default:
-		return false
+		return host == d.host || isLoopbackHost(host)
 	}
 }
 

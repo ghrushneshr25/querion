@@ -2,19 +2,19 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/http/cookiejar"
-	"net/http/httptest"
-	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/databahn/querion/internal/config"
 	"github.com/databahn/querion/internal/control"
-	"github.com/databahn/querion/internal/webui"
+	"github.com/databahn/querion/internal/server"
 )
 
 func inlineMockProfile(name, database string) config.Profile {
@@ -33,19 +33,29 @@ func TestWebUIEndToEndWithMockedDaemon(t *testing.T) {
 	home := t.TempDir()
 	st := seedStore(t, filepath.Join(home, ".querion", "connections.db"), inlineMockProfile("local", "app"))
 	tk := defaultTestTokens()
-	d, _ := startDaemonWith(t, home, st, tk, nil, nil)
-
-	srv, err := webui.New(st, control.New(d.URL(), tk.Admin))
+	d, err := server.New(server.Options{
+		Addr:    "127.0.0.1:0",
+		Version: "test-version",
+		Home:    home,
+		Store:   st,
+		Tokens:  &tk,
+		Logger:  log.New(io.Discard, "", 0),
+		UI:      true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
-	u, err := url.Parse(ts.URL)
-	if err != nil {
-		t.Fatal(err)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = d.Run(ctx) }()
+	t.Cleanup(func() { _ = d.Stop() })
+	if _, err := control.New(d.URL(), tk.Admin).Health(context.Background()); err != nil {
+		waitFor(t, "daemon health", func() bool {
+			_, err := control.New(d.URL(), tk.Admin).Health(context.Background())
+			return err == nil
+		})
 	}
-	srv.SetPort(u.Port())
+	base := "http://" + d.ListenerAddr().String()
 
 	jar, err := cookiejar.New(nil)
 	if err != nil {
@@ -57,13 +67,24 @@ func TestWebUIEndToEndWithMockedDaemon(t *testing.T) {
 			return http.ErrUseLastResponse
 		},
 	}
-	loginResp, err := client.Get(ts.URL + "/login?token=" + srv.LoginToken())
+	loginResp, err := client.Get(base + "/login?token=" + d.UILoginToken())
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, _ = io.Copy(io.Discard, loginResp.Body)
 	loginResp.Body.Close()
 	if loginResp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("login status = %d", loginResp.StatusCode)
+	}
+	// The React shell is served from the same listener as the control API.
+	rootResp, err := client.Get(base + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootHTML, _ := io.ReadAll(rootResp.Body)
+	rootResp.Body.Close()
+	if rootResp.StatusCode != http.StatusOK || !strings.Contains(string(rootHTML), `<div id="root"></div>`) {
+		t.Fatalf("dashboard root status=%d body=%s", rootResp.StatusCode, rootHTML)
 	}
 
 	do := func(method, path string, body any, csrfHeader bool) (int, []byte) {
@@ -76,7 +97,7 @@ func TestWebUIEndToEndWithMockedDaemon(t *testing.T) {
 			}
 			reader = bytes.NewReader(raw)
 		}
-		req, err := http.NewRequest(method, ts.URL+path, reader)
+		req, err := http.NewRequest(method, base+path, reader)
 		if err != nil {
 			t.Fatal(err)
 		}

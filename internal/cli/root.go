@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -29,7 +28,6 @@ import (
 	"github.com/databahn/querion/internal/tokens"
 	"github.com/databahn/querion/internal/tui"
 	"github.com/databahn/querion/internal/version"
-	"github.com/databahn/querion/internal/webui"
 	"github.com/spf13/cobra"
 )
 
@@ -88,26 +86,38 @@ func NewRoot(stdout, stderr io.Writer, stdin io.Reader) *cobra.Command {
 }
 
 func (r *root) serveCmd() *cobra.Command {
-	var httpMode, stdioMode bool
+	var httpMode, stdioMode, uiMode bool
+	var host string
 	var port int
 	cmd := &cobra.Command{Use: "serve", Short: "Run the MCP server", RunE: func(cmd *cobra.Command, args []string) error {
+		if stdioMode && (httpMode || uiMode) {
+			return fmt.Errorf("--stdio cannot be combined with --http or --ui")
+		}
+		if uiMode {
+			httpMode = true
+		}
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
 		if stdioMode {
 			return runStdio(ctx)
 		}
 		if !httpMode {
-			return fmt.Errorf("choose --http or --stdio")
+			return fmt.Errorf("choose --http or --stdio (use --ui to enable the web dashboard)")
 		}
-		addr := fmt.Sprintf("127.0.0.1:%d", port)
-		d, err := server.New(server.Options{Addr: addr})
+		addr := net.JoinHostPort(host, fmt.Sprint(port))
+		d, err := server.New(server.Options{Addr: addr, UI: uiMode})
 		if err != nil {
-			return err
+			return describeStartError(err, addr)
+		}
+		if uiMode {
+			r.printUIBanner(d)
 		}
 		return d.Run(ctx)
 	}}
 	cmd.Flags().BoolVar(&httpMode, "http", false, "run the loopback HTTP daemon")
 	cmd.Flags().BoolVar(&stdioMode, "stdio", false, "run the standalone stdio server")
+	cmd.Flags().BoolVar(&uiMode, "ui", false, "serve the embedded web dashboard on the HTTP listener")
+	cmd.Flags().StringVar(&host, "host", "127.0.0.1", "HTTP bind host (localhost, loopback, 0.0.0.0, or ::)")
 	cmd.Flags().IntVar(&port, "port", 7777, "HTTP port; 0 chooses an ephemeral port")
 	return cmd
 }
@@ -782,57 +792,59 @@ func (r *root) storeCmd() *cobra.Command {
 }
 
 func (r *root) uiCmd() *cobra.Command {
+	var host string
 	var port int
 	var noOpen bool
-	cmd := &cobra.Command{Use: "ui", Short: "Open the local web UI", RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: "ui", Short: "Run the daemon with the local web UI", RunE: func(cmd *cobra.Command, args []string) error {
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
-		st, err := openStore()
+		if _, err := daemonClient(ctx); err == nil {
+			return fmt.Errorf("a querion daemon is already running; stop it with `querion stop` before starting the web UI")
+		}
+		addr := net.JoinHostPort(host, fmt.Sprint(port))
+		d, err := server.New(server.Options{Addr: addr, UI: true})
 		if err != nil {
-			return err
+			return describeStartError(err, addr)
 		}
-		cl, daemonErr := ensureDaemon(ctx)
-		if daemonErr != nil {
-			fmt.Fprintf(r.stderr, "daemon unavailable: %v\n", daemonErr)
-			cl = nil
-		}
-		srv, err := webui.New(st, cl)
-		if err != nil {
-			return err
-		}
-		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-		if err != nil {
-			return err
-		}
-		_, actualPort, err := net.SplitHostPort(ln.Addr().String())
-		if err != nil {
-			_ = ln.Close()
-			return err
-		}
-		srv.SetPort(actualPort)
-		url := fmt.Sprintf("http://127.0.0.1:%s/login?token=%s", actualPort, srv.LoginToken())
-		fmt.Fprintf(r.stdout, "web UI: %s\n", url)
+		url := r.printUIBanner(d)
 		if !noOpen {
 			openBrowser(url)
 		}
-		httpSrv := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
-		errCh := make(chan error, 1)
-		go func() { errCh <- httpSrv.Serve(ln) }()
-		select {
-		case <-ctx.Done():
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			return httpSrv.Shutdown(shutdownCtx)
-		case err := <-errCh:
-			if errors.Is(err, http.ErrServerClosed) {
-				return nil
-			}
-			return err
-		}
+		return d.Run(ctx)
 	}}
-	cmd.Flags().IntVar(&port, "port", 0, "loopback port; 0 chooses an ephemeral port")
+	cmd.Flags().StringVar(&host, "host", "127.0.0.1", "bind host (localhost, loopback, 0.0.0.0, or ::)")
+	cmd.Flags().IntVar(&port, "port", 8080, "HTTP port; 0 chooses an ephemeral port")
 	cmd.Flags().BoolVar(&noOpen, "no-open", false, "do not open the browser")
 	return cmd
+}
+
+func (r *root) printUIBanner(d *server.Daemon) string {
+	host := d.BindHost()
+	switch host {
+	case "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+	base := "http://" + net.JoinHostPort(host, fmt.Sprint(d.Port()))
+	loginURL := base + "/login?token=" + d.UILoginToken()
+	fmt.Fprintf(r.stdout, "Listening on %s\n", d.ListenerAddr())
+	fmt.Fprintf(r.stdout, "Web UI: %s\n", loginURL)
+	if d.BindHost() == "0.0.0.0" || d.BindHost() == "::" {
+		fmt.Fprintln(r.stderr, "warning: the web UI and control API are exposed on all interfaces; keep the login URL private")
+	}
+	return loginURL
+}
+
+func describeStartError(err error, addr string) error {
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "address already in use") || strings.Contains(msg, "only one usage of each socket address") {
+		return fmt.Errorf("cannot listen on %s: address already in use; choose another port with --port or stop the process using it", addr)
+	}
+	if strings.Contains(msg, "another querion daemon is running") {
+		return fmt.Errorf("cannot start querion on %s: %w (stop it with `querion stop` or inspect it with `querion status`)", addr, err)
+	}
+	return fmt.Errorf("cannot start querion on %s: %w", addr, err)
 }
 
 func openBrowser(url string) {

@@ -5,6 +5,7 @@ Querion is a local PostgreSQL connection manager and [Model Context Protocol](ht
 ## Requirements
 
 - Go 1.25+ to build
+- Node.js 20.19+ and npm are required only when developing or rebuilding the embedded web dashboard; released Go builds and tests use the committed `internal/ui/dist` assets and do not need Node.js at runtime
 - PostgreSQL reachable from your machine
 - An OS keychain (macOS Keychain, Windows Credential Manager, or Linux Secret Service) for daemon tokens and for optional store encryption
 - For AWS-backed profiles: [AWS CLI v2](https://docs.aws.amazon.com/cli/), [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html), and named profiles in `~/.aws/credentials` / `~/.aws/config`
@@ -15,11 +16,23 @@ Querion is a local PostgreSQL connection manager and [Model Context Protocol](ht
 go install github.com/databahn/querion/cmd/querion@latest
 ```
 
-Or from a clone:
+Or from a clone, including the embedded React dashboard:
 
 ```bash
+make build
+```
+
+`make build` installs the frontend dependencies, builds the Vite production bundle into `internal/ui/dist`, and compiles the self-contained Go binary at `bin/querion`. To run the steps manually:
+
+```bash
+cd frontend
+npm ci
+npm run build
+cd ..
 go build -o bin/querion ./cmd/querion
 ```
+
+The generated files under `internal/ui/dist` are committed so plain `go build` and `go test ./...` work without installing Node.js. Re-run the frontend build after changing anything in `frontend/`.
 
 The documented install path assumes the repository is `databahn/querion`.
 
@@ -31,7 +44,7 @@ querion
 
 This ensures one detached daemon is running, then opens the TUI. On a fresh machine the TUI asks for the first connection. Saving a connection applies it immediately; there is no separate refresh step. New connections are tested before they are written; uncheck **Test before save** in the form or pass `--skip-test` to the CLI to override that validation. Closing the TUI leaves the daemon and agent sessions running.
 
-`querion` starts the daemon with an ephemeral port and records it in `~/.querion/server.json`. Use `querion serve --http` for a foreground daemon; it defaults to port 7777. For a host that cannot run the bridge, `querion serve --stdio` runs the standalone stdio server against the same store.
+`querion` starts the daemon with an ephemeral port and records it in `~/.querion/server.json`. Use `querion serve --http` for a foreground daemon; it defaults to `127.0.0.1:7777`. Add `--ui` to mount the embedded web dashboard on that same HTTP listener (`querion serve --ui --port 8080`); the dashboard stays disabled unless `--ui` is passed. For a host that cannot run the bridge, `querion serve --stdio` runs the standalone stdio server against the same store. `--stdio` cannot be combined with `--http` or `--ui`.
 
 ## TUI
 
@@ -71,15 +84,43 @@ The add/edit form is keyboard-driven: `↑↓` moves between fields, `←→` ch
 
 ## Web UI
 
-`querion ui` starts a loopback-only web page, opens it in the browser, and keeps it running until you stop the command:
+The dashboard is a React + TypeScript app built with Vite and embedded in the Go binary. It is served by the daemon's existing HTTP listener; there is no separate frontend server and no Node.js dependency at runtime.
 
 ```bash
 querion ui
 ```
 
-The page shows connections as a card grid, with a **New connection** card in the first cell. Click a card to see its full details; **Edit connection** opens the editor drawer. It can add, edit, remove, test, and apply connections, uses the same store revision/fingerprint CAS rules, and auto-applies successful saves to the daemon. The browser never receives the admin token: the command prints a one-time login URL and exchanges it for an HttpOnly session cookie. Use `--no-open` to skip the browser launch and `--port` to choose a fixed loopback port.
+`querion ui` binds to `127.0.0.1:8080`, starts a foreground daemon with the dashboard mounted, prints the actual listening address and a one-time login URL, and opens the browser unless `--no-open` is set. Use `--host` and `--port` to change the bind address (`--port 0` picks an ephemeral port). The banner and login URL always reflect the actual bound host and port. Binding a wildcard address (`0.0.0.0` or `::`) is supported explicitly for trusted networks and prints a warning; the login URL still points at loopback.
+
+To serve the dashboard from a foreground HTTP daemon with the existing `serve` command, add `--ui`:
+
+```bash
+querion serve --ui --host 127.0.0.1 --port 8080
+```
+
+Without `--ui`, `querion serve --http` serves only the control API and MCP endpoint; dashboard routes return `404`. Port conflicts, a failed bind, or an existing daemon fail with a clear startup error. `SIGINT`/`SIGTERM` gracefully shut down the listener, remove the daemon descriptor, and release the start lock.
+
+The page shows connections as cards with search, transport filters, and sorting. Click a card to open its details and edit, remove, or test it. The editor preserves the legacy fields: engine/host/port/database/user, SSL mode, CA source (`system`, embedded `aws-rds`, or custom CA path), client certificate and key, inline secret with separate environment-reference input, AWS Secrets Manager and IAM settings, and AWS SSM tunnel parameters. It can add, edit, remove, test, and apply connections, uses the same store revision/fingerprint CAS rules, and auto-applies successful saves to the daemon.
+
+The browser never receives the admin token: the printed one-time login URL is exchanged for an `HttpOnly`, `SameSite=Strict` session cookie. Dashboard `/api/*` calls are same-origin, mutating calls require the `X-Querion-UI` header and a matching origin, and the host guard validates the exact configured host and port. Responses include CSP and the other security headers. Built assets under `/assets/` are served immutable from the embed, client-side routes fall back to the React shell, and missing assets or unknown `/api/*` paths return errors instead of `index.html`.
 
 Keyboard: `/` focuses the filter, `a` adds, `r` refreshes, `e` edits the selected connection, arrow keys move the selection, and `esc` closes the drawer.
+
+### Frontend development
+
+Run the Go backend and the Vite dev server in two terminals:
+
+```bash
+# Terminal 1: Go backend on the default dev target port
+querion serve --ui --host 127.0.0.1 --port 8080
+
+# Terminal 2: Vite dev server with HMR
+cd frontend
+npm ci
+npm run dev
+```
+
+Vite listens on `http://127.0.0.1:5173` and proxies `/api` and `/login` to `http://127.0.0.1:8080` (override with `VITE_BACKEND_URL`). Open the login URL printed by the backend but use the Vite origin, for example `http://127.0.0.1:5173/login?token=<one-time-token>`, so the session cookie is issued for the dev origin. Edit files under `frontend/src`; HMR updates the browser without restarting Go. Run `npm run build` in `frontend/` to regenerate `internal/ui/dist` for embedding.
 
 ## Connections and storage
 
@@ -113,7 +154,9 @@ An existing JSON store at `~/.querion/connections.json` is imported into `connec
 | `querion refresh [--confirm]` | Preview/apply the store to the running daemon |
 | `querion status [--json]` | Daemon version, generation, store revision, encryption state, reload error |
 | `querion endpoint [--json]` | Print the MCP endpoint |
-| `querion ui [--port 0] [--no-open]` | Open the local web UI for add/edit/remove/test/apply |
+| `querion ui [--host 127.0.0.1] [--port 8080] [--no-open]` | Run the daemon with the embedded web dashboard, single listener, one-time login URL |
+| `querion serve --http [--host 127.0.0.1] [--port 7777]` | Run the foreground control/MCP HTTP daemon (dashboard disabled unless `--ui`) |
+| `querion serve --ui [--host 127.0.0.1] [--port 7777]` | Run the foreground HTTP daemon with the embedded web dashboard mounted |
 | `querion token rotate` | Rotate both daemon tokens in one keychain item |
 | `querion stop` | Stop the daemon through the authenticated control API |
 
@@ -241,6 +284,10 @@ The daemon holds a read lock from connect through row consumption, so a long que
 ```bash
 go test ./...
 go test -race ./...
+# Frontend typecheck and production build (also regenerates internal/ui/dist)
+cd frontend && npm run typecheck && npm run build
+# Full embedded build
+make build
 ```
 
 Integration tests (Postgres required):
@@ -262,10 +309,13 @@ go test -tags=integration ./...
 - The default SQLite store is plaintext at `0600`. Enable encryption when the database may be backed up, synced, or read by another OS user. Encryption protects profile payloads at rest; it does not stop malware running as you, which can ask the keychain or the daemon.
 - Inline plaintext passwords require an explicit per-entry confirmation. Prefer `${ENV}` or Secrets Manager references.
 - MCP transcripts may contain query results; treat dev databases accordingly.
+- The web dashboard login URL contains a single-use token; keep it private. The session cookie is `HttpOnly` and same-origin, mutating requests require the `X-Querion-UI` header, and the exact host/port must match the configured listener. Avoid wildcard binds unless you intentionally expose the daemon and dashboard to other hosts on the network.
 
 ## Architecture and extending
 
 Querion composes three independent axes: **driver**, **authentication strategy**, and **transport**, with TLS as a driver input. The manager opens a transport, authenticates, then calls the driver; it does not contain per-cloud connection logic.
+
+The web dashboard source lives in `frontend/` (React, TypeScript, Vite). Vite builds production assets into `internal/ui/dist`, and `internal/ui/embed.go` embeds that directory with `go:embed`. When `server.Options{UI: true}` is set, `internal/server` creates the dashboard server and calls `webui.Register(mux)` on the daemon's existing `http.ServeMux`, so the UI, MCP endpoint, `/health`, and control API share one listener, authentication model, host guard, and shutdown lifecycle. `querion ui` and `querion serve --ui` both set this option; other daemon entry points do not.
 
 See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the contracts and composition matrix. Engines, authentication plugins, and transports register via `internal/registry` and are wired in `internal/builtin/builtin.go`. See **[docs/EXTENDING.md](docs/EXTENDING.md)** for plugin examples.
 

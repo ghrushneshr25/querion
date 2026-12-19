@@ -4,13 +4,14 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
-	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"path"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,10 +19,8 @@ import (
 	"github.com/databahn/querion/internal/control"
 	"github.com/databahn/querion/internal/db"
 	"github.com/databahn/querion/internal/store"
+	"github.com/databahn/querion/internal/ui"
 )
-
-//go:embed ui.html ui.css ui.js theme.js logo-mark.png logo-full.png
-var assets embed.FS
 
 type Server struct {
 	store   *store.Store
@@ -30,6 +29,7 @@ type Server struct {
 	mu         sync.Mutex
 	loginToken string
 	session    string
+	host       string
 	port       string
 }
 
@@ -75,35 +75,53 @@ func New(st *store.Store, cl *control.Client) (*Server, error) {
 
 func (s *Server) LoginToken() string { return s.loginToken }
 
+// SetPort configures the port used by the host guard. It is retained for
+// callers that only need the port; SetAddress also records the bind host.
 func (s *Server) SetPort(port string) { s.port = port }
+
+// SetAddress configures the host and port accepted by the host guard.
+func (s *Server) SetAddress(host, port string) {
+	s.host = host
+	s.port = port
+}
+
+// Register mounts the dashboard routes on mux. The caller is responsible for
+// ensuring the listener host/port is configured via SetAddress and that
+// security headers are applied; standalone callers should use Handler.
+func (s *Server) Register(mux *http.ServeMux) {
+	wrap := s.securityHeaders
+	mux.Handle("/login", wrap(http.HandlerFunc(s.handleLogin)))
+	mux.Handle("/api", wrap(s.requireSession(s.handleAPIRoot)))
+	mux.Handle("/api/state", wrap(s.requireSession(s.handleState)))
+	mux.Handle("/api/connections", wrap(s.requireSession(s.handleAdd)))
+	mux.Handle("/api/connections/update", wrap(s.requireSession(s.handleUpdate)))
+	mux.Handle("/api/connections/delete", wrap(s.requireSession(s.handleDelete)))
+	mux.Handle("/api/test", wrap(s.requireSession(s.handleTest)))
+	mux.Handle("/api/apply", wrap(s.requireSession(s.handleApply)))
+	mux.Handle("/api/", wrap(s.requireSession(s.handleAPINotFound)))
+	mux.Handle("/assets/", wrap(s.requireSession(s.handleAsset)))
+	mux.Handle("/", wrap(s.requireSession(s.handleSPA)))
+}
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/login", s.handleLogin)
-	mux.HandleFunc("/api/state", s.requireSession(s.handleState))
-	mux.HandleFunc("/api/connections", s.requireSession(s.handleAdd))
-	mux.HandleFunc("/api/connections/update", s.requireSession(s.handleUpdate))
-	mux.HandleFunc("/api/connections/delete", s.requireSession(s.handleDelete))
-	mux.HandleFunc("/api/test", s.requireSession(s.handleTest))
-	mux.HandleFunc("/api/apply", s.requireSession(s.handleApply))
-	mux.HandleFunc("/ui.css", s.requireSession(s.asset("ui.css", "text/css; charset=utf-8")))
-	mux.HandleFunc("/ui.js", s.requireSession(s.asset("ui.js", "application/javascript; charset=utf-8")))
-	mux.HandleFunc("/theme.js", s.requireSession(s.asset("theme.js", "application/javascript; charset=utf-8")))
-	mux.HandleFunc("/logo.png", s.requireSession(s.asset("logo-mark.png", "image/png")))
-	mux.HandleFunc("/logo-full.png", s.requireSession(s.asset("logo-full.png", "image/png")))
-	mux.HandleFunc("/", s.requireSession(s.handleIndex))
-	return s.securityHeaders(mux)
+	s.Register(mux)
+	return mux
 }
 
 func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !hostOK(r, s.port) {
+		if !s.hostOK(r) {
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
 		}
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+		w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -112,10 +130,14 @@ func (s *Server) requireSession(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		c, err := r.Cookie("querion_ui")
 		if err != nil || subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.session)) != 1 {
+			if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api" {
+				writeError(w, http.StatusUnauthorized, "open the URL printed by `querion ui`")
+				return
+			}
 			http.Error(w, "open the URL printed by `querion ui`", http.StatusUnauthorized)
 			return
 		}
-		if r.Method != http.MethodGet {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			if r.Header.Get("X-Querion-UI") != "1" {
 				writeError(w, http.StatusForbidden, "missing X-Querion-UI header")
 				return
@@ -155,12 +177,66 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "invalid or already-used UI token; run `querion ui` again", http.StatusUnauthorized)
 }
 
-func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleAPIRoot(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":        "querion",
+		"api_version": control.APIVersion,
+	})
+}
+
+func (s *Server) handleAPINotFound(w http.ResponseWriter, r *http.Request) {
+	writeError(w, http.StatusNotFound, "not found")
+}
+
+func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	data, err := assets.ReadFile("ui.html")
+	name := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+	if !strings.HasPrefix(name, "assets/") {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := ui.ReadFile(name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", ui.ContentType(name))
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	name := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+	if name != "" && name != "." {
+		if ui.Exists(name) {
+			data, err := ui.ReadFile(name)
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", ui.ContentType(name))
+			w.Header().Set("Cache-Control", "public, max-age=3600")
+			_, _ = w.Write(data)
+			return
+		}
+		// Missing files must not be answered with the SPA shell.
+		if path.Ext(name) != "" {
+			http.NotFound(w, r)
+			return
+		}
+	}
+	data, err := ui.ReadFile("index.html")
 	if err != nil {
 		http.Error(w, "ui unavailable", http.StatusInternalServerError)
 		return
@@ -168,23 +244,6 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(data)
-}
-
-func (s *Server) asset(name, contentType string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		data, err := assets.ReadFile(name)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", contentType)
-		w.Header().Set("Cache-Control", "no-store")
-		_, _ = w.Write(data)
-	}
 }
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
@@ -508,11 +567,23 @@ func findProfile(cfg *config.Config, id, name string) (*config.Profile, bool) {
 	return nil, false
 }
 
-func hostOK(r *http.Request, port string) bool {
-	host, p, err := net.SplitHostPort(r.Host)
-	if err != nil || p != port {
+func (s *Server) hostOK(r *http.Request) bool {
+	host, port, err := net.SplitHostPort(r.Host)
+	if err != nil || s.port == "" || port != s.port {
 		return false
 	}
+	switch s.host {
+	case "":
+		return isLoopbackHost(host)
+	case "0.0.0.0", "::", "[::]":
+		// The operator explicitly asked to bind all interfaces.
+		return true
+	default:
+		return host == s.host || isLoopbackHost(host)
+	}
+}
+
+func isLoopbackHost(host string) bool {
 	switch host {
 	case "127.0.0.1", "localhost", "::1":
 		return true

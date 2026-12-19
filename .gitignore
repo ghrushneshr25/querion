@@ -5,3 +5,5 @@
 .vscode/
 *.test
 coverage.out
+node_modules/
+frontend/.vite/
