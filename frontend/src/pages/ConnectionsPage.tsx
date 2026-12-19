@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import ConnectionCard from "../components/ConnectionCard";
+import BrandArtwork from "../components/BrandArtwork";
 import { useApp } from "../context";
 
 type View = "all" | "direct" | "ssm";
@@ -123,7 +124,8 @@ export default function ConnectionsPage() {
       </div>
 
       {entries.length === 0 ? (
-        <div className="empty-state">
+        <div className="empty-state empty-state-branded">
+          <BrandArtwork />
           <h3>No connections yet</h3>
           <p>
             Add your first PostgreSQL profile. Querion validates it through the

@@ -92,11 +92,16 @@ export default function Layout() {
     <div className="app-shell">
       <aside className="sidebar">
         <Link className="brand" to="/" aria-label="Querion connections">
-          <img src="/logo-mark.png" alt="" className="brand-mark" />
-          <span>
-            <strong>Querion</strong>
-            <small>Database control plane</small>
-          </span>
+          <img
+            src="/logo-full.png"
+            alt=""
+            className="brand-logo brand-logo-dark"
+          />
+          <img
+            src="/logo-light.png"
+            alt=""
+            className="brand-logo brand-logo-light"
+          />
         </Link>
 
         <nav className="nav" aria-label="Main navigation">
