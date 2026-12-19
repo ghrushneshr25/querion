@@ -10,7 +10,7 @@ import (
 
 	"github.com/databahn/querion/internal/certs"
 	"github.com/databahn/querion/internal/config"
-	"github.com/databahn/querion/internal/ssmparams"
+	"github.com/databahn/querion/internal/integrations/cloud/aws/ssmparams"
 	"github.com/databahn/querion/internal/store"
 )
 

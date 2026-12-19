@@ -1,0 +1,74 @@
+/* ------------------------------------------------------------------ */
+/* v0.3.0 OpenSearch workspace styles                                  */
+/* ------------------------------------------------------------------ */
+
+.os-textarea {
+  width: 100%;
+  min-height: 86px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  outline: 0;
+  resize: vertical;
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.os-textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.os-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+}
+
+.os-result {
+  display: grid;
+  gap: 10px;
+  padding: 16px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.os-result-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.os-result-head strong {
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.os-result p {
+  margin: 0;
+}
+
+.os-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.os-tab-stack {
+  display: grid;
+  gap: 16px;
+}
+
+.dynamic-form-checks {
+  display: grid;
+  gap: 10px;
+  margin-top: 14px;
+}

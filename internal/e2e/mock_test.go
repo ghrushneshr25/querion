@@ -11,9 +11,9 @@ import (
 	"time"
 
 	_ "github.com/databahn/querion/internal/builtin"
+	"github.com/databahn/querion/internal/common/registry"
 	"github.com/databahn/querion/internal/config"
-	"github.com/databahn/querion/internal/policy"
-	"github.com/databahn/querion/internal/registry"
+	"github.com/databahn/querion/internal/integrations/database/postgres/policy"
 )
 
 // The e2e tests exercise the real store, daemon, control API, MCP protocol,

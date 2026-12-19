@@ -10,8 +10,8 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/databahn/querion/internal/apperrors"
 	_ "github.com/databahn/querion/internal/builtin"
+	apperrors "github.com/databahn/querion/internal/common/errors"
 	"github.com/databahn/querion/internal/config"
 	"github.com/databahn/querion/internal/db"
 )

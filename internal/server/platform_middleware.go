@@ -135,6 +135,7 @@ func (d *Daemon) protect(v auth.TokenVerifier, h http.Handler) http.Handler {
 			}
 			ctx := d.platform.EnrichContext(r.Context(), actor, reqID)
 			ctx = platform.WithRequestID(ctx, reqID)
+			ctx = platform.WithProtocol(ctx, protocol)
 			ctx, outcome := platform.WithRequestOutcome(ctx)
 			r = r.WithContext(ctx)
 			hw := &statusWriter{ResponseWriter: w, status: http.StatusOK}

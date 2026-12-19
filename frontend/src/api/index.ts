@@ -5,4 +5,6 @@ export * from "./activity";
 export * from "./access";
 export * from "./roles";
 export * from "./platform";
+export * from "./opensearch";
+export * from "./integrations";
 export type * from "../types";

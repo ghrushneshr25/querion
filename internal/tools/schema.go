@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/databahn/querion/internal/apperrors"
+	apperrors "github.com/databahn/querion/internal/common/errors"
 	"github.com/databahn/querion/internal/db"
 	"github.com/databahn/querion/internal/platform"
 )

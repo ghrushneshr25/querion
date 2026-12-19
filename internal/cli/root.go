@@ -65,6 +65,7 @@ func NewRoot(stdout, stderr io.Writer, stdin io.Reader) *cobra.Command {
 		r.uiCmd(),
 		r.migrateCmd(),
 		r.authCmd(),
+		r.openSearchCmd(),
 		&cobra.Command{Use: "version", Short: "Print the version", Run: func(cmd *cobra.Command, args []string) {
 			fmt.Fprintln(r.stdout, version.Version)
 		}},

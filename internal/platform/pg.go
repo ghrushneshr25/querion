@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/databahn/querion/internal/version"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -276,7 +277,8 @@ func OpenStore(ctx context.Context, cfg Config, keys KeyProvider) (*Store, error
 	return s, nil
 }
 
-var Version = "0.2.0"
+// Version is kept for compatibility; internal/version is the single source of truth.
+var Version = version.Version
 
 func instanceName() string {
 	if h, err := os.Hostname(); err == nil && h != "" {

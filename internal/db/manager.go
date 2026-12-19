@@ -5,10 +5,10 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/databahn/querion/internal/apperrors"
+	apperrors "github.com/databahn/querion/internal/common/errors"
+	"github.com/databahn/querion/internal/common/registry"
 	"github.com/databahn/querion/internal/config"
-	"github.com/databahn/querion/internal/registry"
-	"github.com/databahn/querion/internal/secrets"
+	"github.com/databahn/querion/internal/integrations/cloud/aws/secrets"
 )
 
 type Manager struct {

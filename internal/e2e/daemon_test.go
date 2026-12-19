@@ -13,10 +13,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/databahn/querion/internal/common/registry"
 	"github.com/databahn/querion/internal/config"
 	"github.com/databahn/querion/internal/control"
-	"github.com/databahn/querion/internal/registry"
-	"github.com/databahn/querion/internal/secrets"
+	"github.com/databahn/querion/internal/integrations/cloud/aws/secrets"
 	"github.com/databahn/querion/internal/server"
 	"github.com/databahn/querion/internal/store"
 	"github.com/databahn/querion/internal/tokens"

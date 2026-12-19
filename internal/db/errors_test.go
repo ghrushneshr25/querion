@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/databahn/querion/internal/apperrors"
+	apperrors "github.com/databahn/querion/internal/common/errors"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 

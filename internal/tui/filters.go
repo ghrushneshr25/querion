@@ -3,7 +3,7 @@ package tui
 import (
 	"strings"
 
-	"github.com/databahn/querion/internal/ssmparams"
+	"github.com/databahn/querion/internal/integrations/cloud/aws/ssmparams"
 )
 
 func normalizeFilter(s string) string {

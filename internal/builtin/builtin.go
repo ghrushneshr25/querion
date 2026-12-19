@@ -1,12 +1,15 @@
-// Package builtin registers default drivers, authentication strategies, and
-// transports. Add new plugins with a blank import here (plug-and-play).
+// Package builtin registers default integrations, drivers, authentication
+// strategies, and transports. Add new providers with a blank import here
+// (plug-and-play); common/registry holds deterministic integration metadata.
 package builtin
 
 import (
-	_ "github.com/databahn/querion/internal/plugin/authentication/awsiam"
-	_ "github.com/databahn/querion/internal/plugin/authentication/awssecrets"
-	_ "github.com/databahn/querion/internal/plugin/authentication/password"
-	_ "github.com/databahn/querion/internal/plugin/driver/postgres"
-	_ "github.com/databahn/querion/internal/plugin/transport/awsssm"
-	_ "github.com/databahn/querion/internal/plugin/transport/direct"
+	_ "github.com/databahn/querion/internal/integrations/cloud/aws"
+	_ "github.com/databahn/querion/internal/integrations/cloud/aws/iam"
+	_ "github.com/databahn/querion/internal/integrations/cloud/aws/secretsmanager"
+	_ "github.com/databahn/querion/internal/integrations/cloud/aws/ssmtransport"
+	_ "github.com/databahn/querion/internal/integrations/database/auth/password"
+	_ "github.com/databahn/querion/internal/integrations/database/postgres"
+	_ "github.com/databahn/querion/internal/integrations/database/transport/direct"
+	_ "github.com/databahn/querion/internal/integrations/search/opensearch"
 )

@@ -7,7 +7,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/databahn/querion/internal/apperrors"
+	apperrors "github.com/databahn/querion/internal/common/errors"
 	"github.com/databahn/querion/internal/control"
 	"github.com/databahn/querion/internal/store"
 )

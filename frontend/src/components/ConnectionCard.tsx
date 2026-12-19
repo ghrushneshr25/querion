@@ -1,7 +1,34 @@
 import { Link } from "react-router-dom";
-import type { ProfileEntry } from "../types";
+import type { Profile, ProfileEntry } from "../types";
+
+export function isOpenSearchProfile(profile: Profile | undefined): boolean {
+  return (profile?.connection.engine || "postgres").toLowerCase() === "opensearch";
+}
+
+export function deploymentLabel(value: string | undefined): string {
+  switch (value) {
+    case "aws_service":
+      return "AWS OpenSearch Service";
+    case "aws_serverless":
+      return "AWS OpenSearch Serverless";
+    default:
+      return "Self-managed OpenSearch";
+  }
+}
 
 export function providerLabel(entry: ProfileEntry): string {
+  if (isOpenSearchProfile(entry.profile)) {
+    switch (entry.profile.connection.auth_type) {
+      case "basic":
+        return "Basic auth";
+      case "api_key":
+        return entry.has_inline_secret ? "API key (stored)" : "API key";
+      case "aws_sigv4":
+        return "AWS SigV4";
+      default:
+        return "No authentication";
+    }
+  }
   if (entry.profile.credentials.provider === "inline") {
     return entry.has_inline_secret ? "Inline secret" : "Environment reference";
   }
@@ -15,6 +42,9 @@ export function providerLabel(entry: ProfileEntry): string {
 }
 
 export function transportLabel(entry: ProfileEntry): string {
+  if (isOpenSearchProfile(entry.profile)) {
+    return deploymentLabel(entry.profile.connection.deployment_type);
+  }
   return entry.profile.aws?.ssm_tunnel ? "AWS SSM tunnel" : "Direct TCP";
 }
 
@@ -36,7 +66,8 @@ export default function ConnectionCard({
   onDelete,
 }: Props) {
   const profile = entry.profile;
-  const tunnel = profile.aws?.ssm_tunnel;
+  const openSearch = isOpenSearchProfile(profile);
+  const tunnel = openSearch ? undefined : profile.aws?.ssm_tunnel;
   const disabledTitle = canManage
     ? undefined
     : "Requires full connection access or an administrator role";
@@ -54,7 +85,9 @@ export default function ConnectionCard({
             <Link to={`/connections/${profile.id}`}>{profile.name}</Link>
           </h2>
           <p>
-            {profile.connection.database} · {profile.connection.user || "no user"}
+            {openSearch
+              ? profile.connection.endpoint
+              : `${profile.connection.database} · ${profile.connection.user || "no user"}`}
           </p>
         </div>
         <span className={`pill ${profile.allow_writes ? "write" : "read"}`}>
@@ -66,12 +99,14 @@ export default function ConnectionCard({
         <div>
           <dt>Endpoint</dt>
           <dd>
-            {profile.connection.host}:{profile.connection.port}
+            {openSearch
+              ? profile.connection.endpoint
+              : `${profile.connection.host}:${profile.connection.port}`}
           </dd>
         </div>
         <div>
           <dt>Engine</dt>
-          <dd>{profile.connection.engine || "postgres"}</dd>
+          <dd>{openSearch ? "OpenSearch" : profile.connection.engine || "postgres"}</dd>
         </div>
         <div>
           <dt>Transport</dt>

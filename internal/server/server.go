@@ -18,15 +18,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/databahn/querion/internal/common/registry"
 	"github.com/databahn/querion/internal/config"
 	"github.com/databahn/querion/internal/control"
 	"github.com/databahn/querion/internal/db"
 	"github.com/databahn/querion/internal/hostutil"
+	"github.com/databahn/querion/internal/integrations/cloud/aws/secrets"
+	"github.com/databahn/querion/internal/integrations/search/opensearch"
 	"github.com/databahn/querion/internal/logbook"
 	"github.com/databahn/querion/internal/mcp"
 	"github.com/databahn/querion/internal/platform"
-	"github.com/databahn/querion/internal/registry"
-	"github.com/databahn/querion/internal/secrets"
 	"github.com/databahn/querion/internal/store"
 	"github.com/databahn/querion/internal/tokens"
 	"github.com/databahn/querion/internal/version"
@@ -45,6 +46,8 @@ type Options struct {
 	// Platform enables the Commercial platform mode (PostgreSQL + RBAC +
 	// activity/retention + local/SSO authentication).
 	Platform *platform.App
+	// OpenSearch optionally overrides the OpenSearch manager (tests/embedding).
+	OpenSearch *opensearch.Manager
 	// PersonalAuth enables the Personal edition dashboard auth mode ("none" or
 	// "password") backed by the local SQLite store.
 	PersonalAuth     string
@@ -64,6 +67,7 @@ type Daemon struct {
 	platform       *platform.App
 	platformUI     *platform.HTTPServer
 	manager        *db.Manager
+	opensearch     *opensearch.Manager
 	tokens         tokens.Set
 	instance       string
 	nonce          string
@@ -189,6 +193,10 @@ func New(opts Options) (*Daemon, error) {
 	}
 	mgr := db.NewManagerFromConfig(snap.Config, opts.Secrets, opts.Tunnel)
 	mgr.SetStoreState(snap.State)
+	openSearchMgr := opts.OpenSearch
+	if openSearchMgr == nil {
+		openSearchMgr = opensearch.NewManager(opts.Store)
+	}
 	listener, err := net.Listen("tcp", opts.Addr)
 	if err != nil {
 		book.Error("server", err)
@@ -205,6 +213,7 @@ func New(opts Options) (*Daemon, error) {
 		store:          opts.Store,
 		platform:       opts.Platform,
 		manager:        mgr,
+		opensearch:     openSearchMgr,
 		tokens:         tk,
 		instance:       randomHex(16),
 		nonce:          randomHex(16),
@@ -356,6 +365,9 @@ func (d *Daemon) Stop() error {
 		}
 		d.workerWG.Wait()
 		_ = d.manager.Close()
+		if d.opensearch != nil {
+			d.opensearch.Close()
+		}
 		d.logInfof("server", "daemon stopped")
 		d.removeOwnDescriptor()
 		if d.lock != nil {
@@ -380,7 +392,7 @@ func (d *Daemon) removeOwnDescriptor() {
 }
 
 func (d *Daemon) buildHandler() http.Handler {
-	mcpServer := mcp.NewServer(d.manager)
+	mcpServer := mcp.NewServer(d.manager, d.opensearch)
 	stream := sdkmcp.NewStreamableHTTPHandler(func(*http.Request) *sdkmcp.Server {
 		return mcpServer
 	}, &sdkmcp.StreamableHTTPOptions{SessionTimeout: 30 * time.Minute})
@@ -400,6 +412,28 @@ func (d *Daemon) buildHandler() http.Handler {
 	}
 	if d.platformUI != nil {
 		d.platformUI.Register(mux)
+	}
+	if d.opensearch != nil {
+		osHandler := d.openSearchHandler()
+		if d.platformUI != nil {
+			mux.Handle("/api/connections/", d.platformUI.WrapAuthenticated(osHandler))
+		} else if d.ui != nil {
+			mux.Handle("/api/connections/", d.ui.WrapSession(osHandler))
+		}
+	}
+	integrationsHandler := http.HandlerFunc(d.handleIntegrationsAPI)
+	if d.platformUI != nil {
+		wrapped := d.platformUI.WrapAuthenticated(integrationsHandler)
+		mux.Handle("/api/integrations", wrapped)
+		mux.Handle("/api/v1/integrations", wrapped)
+	} else if d.ui != nil {
+		wrapped := d.ui.WrapSession(integrationsHandler)
+		mux.Handle("/api/integrations", wrapped)
+		mux.Handle("/api/v1/integrations", wrapped)
+	} else {
+		wrapped := d.protect(d.verifier(false), integrationsHandler)
+		mux.Handle("/api/integrations", wrapped)
+		mux.Handle("/api/v1/integrations", wrapped)
 	}
 	return http.NewCrossOriginProtection().Handler(mux)
 }

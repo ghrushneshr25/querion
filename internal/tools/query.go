@@ -5,11 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/databahn/querion/internal/apperrors"
+	apperrors "github.com/databahn/querion/internal/common/errors"
+	"github.com/databahn/querion/internal/common/registry"
 	"github.com/databahn/querion/internal/db"
 	"github.com/databahn/querion/internal/platform"
-	"github.com/databahn/querion/internal/policy"
-	"github.com/databahn/querion/internal/registry"
 )
 
 type QueryService struct {
@@ -48,7 +47,12 @@ func (q *QueryService) ExecuteRead(ctx context.Context, in ExecuteReadInput) (*Q
 	if err != nil {
 		return nil, err
 	}
-	if err := policy.CheckReadAllowed(name, profile.AllowWrites, in.SQL); err != nil {
+	engine, err := registry.Engine(profile.EngineName())
+	if err != nil {
+		pe.finish(ctx, execFailureStatus(ctx), nil, nil, "validation_error", err.Error())
+		return nil, apperrors.New(apperrors.KindValidation, name, err.Error())
+	}
+	if err := engine.Dialect.CheckReadAllowed(name, profile.AllowWrites, in.SQL); err != nil {
 		recordPolicyDenied(ctx, pe, connID, name, "read", in.SQL, err)
 		return nil, err
 	}
@@ -86,7 +90,12 @@ func (q *QueryService) ExecuteWrite(ctx context.Context, in ExecuteWriteInput) (
 	if err != nil {
 		return nil, err
 	}
-	if err := policy.CheckWriteAllowed(name, profile.AllowWrites, in.SQL); err != nil {
+	engine, err := registry.Engine(profile.EngineName())
+	if err != nil {
+		pe.finish(ctx, execFailureStatus(ctx), nil, nil, "validation_error", err.Error())
+		return nil, apperrors.New(apperrors.KindValidation, name, err.Error())
+	}
+	if err := engine.Dialect.CheckWriteAllowed(name, profile.AllowWrites, in.SQL); err != nil {
 		recordPolicyDenied(ctx, pe, connID, name, "write", in.SQL, err)
 		return nil, err
 	}

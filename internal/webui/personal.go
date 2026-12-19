@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/databahn/querion/internal/personal"
+	"github.com/databahn/querion/internal/version"
 )
 
 type personalSettings struct {
@@ -50,7 +51,11 @@ func (s *Server) ConfigurePersonal(authMode, authFile string) error {
 var personalCapabilities = []string{
 	"connection.read", "connection.manage", "connection.execute_read", "connection.execute_write",
 	"activity.read", "activity.query_text.read", "activity.export", "retention.manage",
-	"access.manage", "roles.manage", "platform.manage", "*",
+	"access.manage", "roles.manage", "platform.manage",
+	"opensearch.connection.view", "opensearch.connection.manage", "opensearch.search.execute",
+	"opensearch.document.read", "opensearch.document.write", "opensearch.index.read", "opensearch.index.manage",
+	"opensearch.cluster.read", "opensearch.cluster.manage", "opensearch.snapshot.read", "opensearch.snapshot.manage",
+	"opensearch.security.read", "opensearch.security.manage", "opensearch.audit.read", "*",
 }
 
 func personalCSRFOK(r *http.Request) bool {
@@ -236,7 +241,7 @@ func (s *Server) handlePersonalNotFound(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handlePersonalStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"edition": "personal", "version": "0.2.0", "instance_id": "personal", "auth_provider": "personal",
+		"edition": "personal", "version": version.Version, "instance_id": "personal", "auth_provider": "personal",
 		"identity_provider": "personal", "db_health": map[string]any{"ok": true},
 		"database": map[string]any{"ok": true, "engine": "sqlite"},
 		"sso":      map[string]any{"status": "not used"},

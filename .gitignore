@@ -10,3 +10,5 @@ frontend/.vite/
 .agents/
 .grok/
 skills-lock.json
+__pycache__/
+*.pyc

@@ -2,7 +2,7 @@ package config
 
 import (
 	"github.com/databahn/querion/internal/certs"
-	"github.com/databahn/querion/internal/registry"
+	"github.com/databahn/querion/internal/common/registry"
 )
 
 // AuthSpec exposes the authentication axis independently of the driver or

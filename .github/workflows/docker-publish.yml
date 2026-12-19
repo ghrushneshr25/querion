@@ -1,0 +1,146 @@
+name: Publish Docker image
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Semantic version bump"
+        required: true
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: write
+
+concurrency:
+  group: docker-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ${{ vars.DOCKERHUB_REPOSITORY || format('{0}/querion', secrets.DOCKERHUB_USERNAME) }}
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check Docker Hub configuration
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [ -z "$DOCKERHUB_USERNAME" ] || [ -z "$DOCKERHUB_TOKEN" ]; then
+            echo "Missing DOCKERHUB_USERNAME or DOCKERHUB_TOKEN repository secrets." >&2
+            exit 1
+          fi
+          if [ -z "${IMAGE_NAME}" ]; then
+            echo "Docker image name is empty. Set DOCKERHUB_USERNAME or vars.DOCKERHUB_REPOSITORY." >&2
+            exit 1
+          fi
+
+      - name: Determine release version
+        id: release
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            SOURCE_VERSION="$(sed -n 's/.*Version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' internal/version/version.go | head -n 1)"
+            if [ "$SOURCE_VERSION" != "$VERSION" ]; then
+              echo "Tag v${VERSION} does not match internal/version/version.go (${SOURCE_VERSION}); use workflow_dispatch to bump and publish instead." >&2
+              exit 1
+            fi
+          else
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              BUMP="${{ inputs.bump }}"
+            else
+              BUMP="patch"
+            fi
+            VERSION="$(python3 scripts/bump_version.py "${BUMP}")"
+            echo "Bumped application version to ${VERSION}"
+          fi
+          if ! [[ "${VERSION}" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Invalid release version: ${VERSION}" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "major=${VERSION%%.*}" >> "$GITHUB_OUTPUT"
+          echo "major_minor=${VERSION%.*}" >> "$GITHUB_OUTPUT"
+          echo "Release version: ${VERSION}"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=${{ steps.release.outputs.version }}
+            type=raw,value=${{ steps.release.outputs.major_minor }}
+            type=raw,value=${{ steps.release.outputs.major }}
+            type=sha,prefix=sha-
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.title=Querion
+            org.opencontainers.image.description=Local PostgreSQL and OpenSearch connection manager with MCP, CLI, TUI, and embedded web dashboard
+            org.opencontainers.image.source=https://github.com/ghrushneshr25/querion
+            org.opencontainers.image.licenses=Apache-2.0
+            org.opencontainers.image.version=${{ steps.release.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: true
+          sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Commit version bump and push release tag
+        if: github.ref_type != 'tag'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add internal/version/version.go frontend/src/version.ts frontend/package.json frontend/package-lock.json
+          if git diff --cached --quiet; then
+            echo "No version files changed; skipping commit."
+          else
+            git commit -m "chore(release): v${VERSION} [skip ci]"
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git tag -a "v${VERSION}" -m "Querion v${VERSION}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+            git push origin "v${VERSION}"
+          fi

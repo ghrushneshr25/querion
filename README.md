@@ -1,12 +1,12 @@
 # querion
 
-Querion is a local PostgreSQL connection manager and [Model Context Protocol](https://modelcontextprotocol.io/) server for Cursor and other MCP hosts. It ships one binary with a TUI, a long-lived loopback HTTP daemon, and a stdio bridge. Agents explore schema and run `SELECT`/`EXPLAIN` by default, with opt-in DML per connection.
+Querion is a local PostgreSQL and OpenSearch connection manager and [Model Context Protocol](https://modelcontextprotocol.io/) server for Cursor and other MCP hosts. It ships one binary with a TUI, a long-lived loopback HTTP daemon, and a stdio bridge. Agents explore PostgreSQL schemas and run `SELECT`/`EXPLAIN` by default, with opt-in DML per connection; OpenSearch connections expose Query DSL, document, index, cluster, snapshot, and plugin-gated operations with mutations blocked by default.
 
 ## Requirements
 
 - Go 1.25+ to build
 - Node.js 20.19+ and npm are required only when developing or rebuilding the embedded web dashboard; released Go builds and tests use the committed `internal/ui/dist` assets and do not need Node.js at runtime
-- PostgreSQL reachable from your machine
+- PostgreSQL and/or OpenSearch reachable from your machine (OpenSearch 1.x/2.x, AWS OpenSearch Service, or AWS OpenSearch Serverless)
 - Local `0600` files under `~/.querion` for Personal daemon tokens, optional store encryption keys, and Personal password credentials (created on demand; no OS keychain is used)
 - For AWS-backed profiles: [AWS CLI v2](https://docs.aws.amazon.com/cli/), [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html), and named profiles in `~/.aws/credentials` / `~/.aws/config`
 
@@ -36,6 +36,115 @@ The generated files under `internal/ui/dist` are committed so plain `go build` a
 
 The documented install path assumes the repository is `databahn/querion`.
 
+## Run end-to-end with Docker
+
+The `Dockerfile` uses a three-stage build: Node builds the embedded React dashboard, Go builds a stripped static binary with the freshly built assets, and the runtime image contains only that binary plus `ca-certificates` on Alpine. No Node, npm, Go toolchain, source tree, or `node_modules` is shipped in the final image. The container runs as non-root UID `10001` and persists state in `/home/querion/.querion`.
+
+### Docker Compose quick start (Querion + PostgreSQL + OpenSearch)
+
+```bash
+# Build images and start Querion with demo PostgreSQL and OpenSearch services.
+docker compose up --build -d
+
+# Follow startup logs and wait for health checks.
+docker compose logs -f querion
+
+# Open the dashboard (Personal edition, QUERION_PERSONAL_AUTH=none by default).
+open http://localhost:8080
+```
+
+Add the bundled demo connections from another terminal so the UI has something to query:
+
+```bash
+docker compose exec querion querion connections add \
+  --name local-postgres \
+  --host postgres --port 5432 --database querion_demo \
+  --user querion --password-env PGPASSWORD
+
+docker compose exec querion querion connections add \
+  --name local-opensearch \
+  --engine opensearch --endpoint http://opensearch:9200 \
+  --deployment-type self_managed --auth-type none
+```
+
+Both connections are read-only by default (`allow_writes=false`). Enable writes from the connection editor or by passing `--allow-writes`; create/delete indexes and documents in the OpenSearch workspace or via `querion opensearch ...`.
+
+| Service | Address from host | Address from Querion container |
+|---|---|---|
+| Querion UI/API/MCP | `http://localhost:8080` | `http://127.0.0.1:8080` |
+| PostgreSQL 16 | `localhost:5432` | `postgres:5432` (db/user/password: `querion_demo` / `querion` / `querion`) |
+| OpenSearch 2.17 | `http://localhost:9200` | `http://opensearch:9200` |
+
+Optional environment overrides: `POSTGRES_PORT`, `OPENSEARCH_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`.
+
+> Keep the Querion container port mapped as `8080:8080` (the host guard validates the request host and port; mapping a different host port to container port `8080` is rejected).
+
+To enable the Personal password screen instead of open local access:
+
+```bash
+export QUERION_PERSONAL_AUTH=password
+docker compose up -d
+docker compose exec querion querion auth setup --username admin --password 'change-me'
+```
+
+### Publishing a public Docker image
+
+The repository includes `.github/workflows/docker-publish.yml`, which automatically version-bumps and publishes a multi-architecture image (`linux/amd64` and `linux/arm64`) to Docker Hub. Build stages are discarded so only the static binary and Alpine runtime are pushed.
+
+One-time setup:
+
+1. Create a **public** repository on [Docker Hub](https://hub.docker.com/), for example `ghrushneshr25/querion`.
+2. Create a Docker Hub access token with **Read & Write** permission.
+3. In the GitHub repository, open **Settings → Secrets and variables → Actions** and add:
+   - `DOCKERHUB_USERNAME` — your Docker Hub username
+   - `DOCKERHUB_TOKEN` — the access token
+   - Optional variable `DOCKERHUB_REPOSITORY` if the repository is not `<username>/querion`
+4. Ensure GitHub Actions can push the version-bump commit and tag to `main` (the workflow uses the built-in `GITHUB_TOKEN` with `contents: write`; adjust branch protection if it blocks `github-actions[bot]`).
+
+Automatic releases:
+
+- **Every push to `main`** runs the workflow. It bumps the patch version in `internal/version/version.go`, `frontend/src/version.ts`, `frontend/package.json`, and `frontend/package-lock.json`, builds and pushes the image, then commits `chore(release): vX.Y.Z [skip ci]` and pushes the matching `vX.Y.Z` tag.
+- **Minor or major bumps:** open **Actions → Publish Docker image → Run workflow**, choose `patch`, `minor`, or `major`, and run it from `main`.
+- **Manual tags:** pushing an existing `vX.Y.Z` tag that matches `internal/version/version.go` publishes that exact version without bumping.
+- Local version bump helper: `python3 scripts/bump_version.py patch|minor|major|X.Y.Z`.
+
+Each release publishes `X.Y.Z`, `X.Y`, `X`, `latest`, and `sha-*` tags. After the first successful run, confirm the Docker Hub repository visibility is **Public**; anonymous pulls then work everywhere:
+
+```bash
+docker pull ghrushneshr25/querion:latest
+docker run --rm -p 8080:8080 \
+  -v querion-data:/home/querion/.querion \
+  ghrushneshr25/querion:latest
+```
+
+To use a published version with the bundled Compose services instead of building locally:
+
+```bash
+docker pull ghrushneshr25/querion:<version>
+QUERION_IMAGE=ghrushneshr25/querion:<version> docker compose up -d --no-build
+```
+
+Do not put credentials or `.querion` store data in the image; runtime state belongs in the mounted volume. The workflow requires the two Docker Hub secrets above and never embeds them in the image.
+
+### Standalone Docker image
+
+```bash
+docker build -t querion:local .
+
+# Run the dashboard/daemon on port 8080 with persistent state.
+docker run --rm --name querion -p 8080:8080 \
+  -v querion-data:/home/querion/.querion \
+  querion:local
+
+# Or run CLI commands against the same image (persist the volume for reuse).
+docker run --rm -v querion-data:/home/querion/.querion querion:local connections list --json
+docker run --rm -i -v querion-data:/home/querion/.querion querion:local serve --stdio
+```
+
+The default container command is `querion ui --host 0.0.0.0 --port 8080 --no-open`. Override it by appending another command to `docker run` or editing `command:` in Compose.
+
+Stop and remove demo data with `docker compose down -v`. The Compose credentials and disabled OpenSearch security plugin are for local development only; use strong credentials and enable OpenSearch native security/TLS for shared environments.
+
 ## First run
 
 ```bash
@@ -51,7 +160,7 @@ This ensures one detached daemon is running, then opens the TUI. On a fresh mach
 `querion` opens a full-screen terminal application. It uses the alternate screen buffer, a persistent header with daemon/store/encryption state, a connection list, a detail pane, and a contextual footer.
 
 ```text
- querion  v0.1.0                  ● daemon online · gen 3 · store ready · enc off
+ querion  v0.3.0                  ● daemon online · gen 3 · store ready · enc off
 ──────────────────────────────────────────────────────────────────────────────
 ╭ Connections 2 ──────────────╮ ╭ local  postgres  read-only ────────────────╮
 │ ▸ local                     │ │ Host         127.0.0.1:54329               │
@@ -100,7 +209,7 @@ querion serve --ui --host 127.0.0.1 --port 8080
 
 Without `--ui`, `querion serve --http` serves only the control API and MCP endpoint; dashboard routes return `404`. Port conflicts, a failed bind, or an existing daemon fail with a clear startup error. `SIGINT`/`SIGTERM` gracefully shut down the listener, remove the daemon descriptor, and release the start lock.
 
-The page shows connections as cards with search, transport filters, and sorting. Click a card to open its details and edit, remove, or test it. The editor preserves the legacy fields: engine/host/port/database/user, SSL mode, CA source (`system`, embedded `aws-rds`, or custom CA path), client certificate and key, inline secret with separate environment-reference input, AWS Secrets Manager and IAM settings, and AWS SSM tunnel parameters. It can add, edit, remove, test, and apply connections, uses the same store revision/fingerprint CAS rules, and auto-applies successful saves to the daemon.
+The page shows connections as cards with search, transport filters, and sorting. Click a card to open its details and edit, remove, or test it. The connection editor renders its fields dynamically from `GET /api/integrations`, which returns the registered integration catalog with each provider's default profile, sections, and field schema (types, options, defaults, conditions, and secret/env-ref handling); adding or changing integration fields does not require frontend changes. OpenSearch connections open a dedicated workspace with capability discovery and tabs for Query DSL, Index Explorer, Documents, Mappings, Aliases, Templates, Data Streams, Pipelines, Cluster, Snapshots, Security, Advanced operations, Audit history, and Configuration; write actions are disabled in read-only mode and when the caller lacks the matching capability. The editor preserves the legacy fields: engine/host/port/database/user, SSL mode, CA source (`system`, embedded `aws-rds`, or custom CA path), client certificate and key, inline secret with separate environment-reference input, AWS Secrets Manager and IAM settings, and AWS SSM tunnel parameters. It can add, edit, remove, test, and apply connections, uses the same store revision/fingerprint CAS rules, and auto-applies successful saves to the daemon.
 
 The browser never receives the admin token: the printed one-time login URL is exchanged for an `HttpOnly`, `SameSite=Strict` session cookie. Dashboard `/api/*` calls are same-origin, mutating calls require the `X-Querion-UI` header and a matching origin, and the host guard validates the exact configured host and port. Responses include CSP and the other security headers. Built assets under `/assets/` are served immutable from the embed, client-side routes fall back to the React shell, and missing assets or unknown `/api/*` paths return errors instead of `index.html`.
 
@@ -153,6 +262,7 @@ An existing JSON store at `~/.querion/connections.json` is imported into `connec
 | `querion connections remove <name> --yes` | Remove a connection |
 | `querion connections test <name>` | Test through the daemon, or locally as a non-authoritative fallback |
 | `querion import <legacy-config> [--merge|--replace]` | Import an old `profiles` config |
+| `querion opensearch <operation> <connection>` | Execute a registered OpenSearch operation; `opensearch operations` lists operations, aliases include `search`, `health`, `indices`, `mappings`, `aliases`, `templates`, `pipelines`, `data-streams`, `snapshots`, `users`, `roles`, `role-mappings` |
 | `querion refresh [--confirm]` | Preview/apply the store to the running daemon |
 | `querion status [--json]` | Daemon version, generation, store revision, encryption state, reload error |
 | `querion endpoint [--json]` | Print the MCP endpoint |
@@ -193,6 +303,39 @@ On disk the store is a SQLite database with a `meta` table (schema version, encr
 - `allow_insecure_tunnel_tls` defaults to false. A tunneled profile whose `sslmode` is not `verify-ca` or `verify-full` must set it explicitly.
 - `max_rows` is a row cap. Read results also stop before a 12 MiB serialized-byte budget and set `truncated`.
 - When exactly one profile is configured, tools may omit `profile`.
+
+### OpenSearch connections
+
+Set `connection.engine` to `opensearch` to add a first-class OpenSearch connection. OpenSearch profiles reuse the same `allow_writes` policy and credential redaction rules as PostgreSQL profiles:
+
+```json
+{
+  "name": "logs",
+  "connection": {
+    "engine": "opensearch",
+    "endpoint": "https://search.example.us-east-1.es.amazonaws.com",
+    "deployment_type": "aws_service",
+    "auth_type": "aws_sigv4",
+    "request_timeout_seconds": 30,
+    "connection_timeout_seconds": 10
+  },
+  "credentials": {
+    "provider": "inline",
+    "profile": "prod",
+    "region": "us-east-1"
+  },
+  "allow_writes": false,
+  "max_rows": 1000
+}
+```
+
+- `deployment_type` is `self_managed`, `aws_service`, or `aws_serverless`. Security and ISM features are disabled for `aws_serverless`; plugin features (security, ISM, transform, alerting, anomaly detection, ML/kNN/neural) are discovered from the cluster root endpoint and `/_cat/plugins` and operations are capability-gated before execution.
+- `auth_type` is `none`, `basic`, `api_key`, or `aws_sigv4`. Basic auth uses `connection.user` plus `credentials.password` (an `${ENV}` reference is preferred). API key auth uses `credentials.api_key` (also `${ENV}`-aware, stored redacted/encrypted). AWS SigV4 resolves credentials from the shared profile/region or the default AWS credential chain and signs requests with service `es` (or `aoss` for `aws_serverless`).
+- `tls_insecure_skip_verify` skips certificate verification for local development only. `sslrootcert` accepts `system`, `aws-rds`, or a PEM path; `sslcert` and `sslkey` configure mTLS.
+- Every registered operation is classified as `READ` or `MUTATION`; unknown operations are rejected before contacting OpenSearch. When `allow_writes` is `false` (the default), mutations are rejected locally with a structured `read_only_restriction` error and audited without issuing any request to OpenSearch. POST-based search (`_search`) is a `READ` and remains available on read-only connections.
+- Connectivity can be tested with `querion connections test <name>` or `querion opensearch test <connection>`. Connection capabilities and operation audit history are available through REST/MCP and the web workspace.
+
+OpenSearch CLI flags on `connections add`/`edit`: `--engine opensearch --endpoint <url> --deployment-type <type> --auth-type <type>`, `--password-env <ENV>` for basic, `--api-key-env <ENV>` for API key, `--aws-profile`/`--aws-region` for SigV4, `--request-timeout`, `--connection-timeout`, and `--tls-insecure-skip-verify`. The `opensearch` command accepts `--body`, `--file -`, `--index`, repeatable `--param key=value`, and repeatable `--query key=value`.
 
 ## Logs and error details
 
@@ -268,6 +411,8 @@ For a direct HTTP host, use `querion endpoint --json` for the URL. In Personal e
 
 DDL is always rejected. Multi-statement SQL is rejected. Multi-statement detection ignores comments, quoted strings, and dollar-quoted bodies; `SELECT ... INTO` and `FOR UPDATE`/`FOR SHARE` are treated as writes, and data-modifying CTEs are classified as writes. Unknown-profile errors list the available names; Commercial edition limits that list to connections the caller can access.
 
+When the store contains at least one OpenSearch profile, additional MCP tools are registered: `opensearch_cluster_info`, `opensearch_cluster_health`, `opensearch_get_cluster_stats`, `opensearch_list_indices`, `opensearch_get_index`, `opensearch_get_mappings`, `opensearch_search`, `opensearch_count`, `opensearch_get_document`, `opensearch_get_aliases`, `opensearch_list_templates`, `opensearch_list_data_streams`, `opensearch_create_index`, `opensearch_delete_index`, `opensearch_create_document`, `opensearch_update_document`, `opensearch_delete_document`, `opensearch_bulk`, `opensearch_update_mapping`, `opensearch_manage_alias`, `opensearch_create_pipeline`, `opensearch_create_snapshot`, `opensearch_restore_snapshot`, `opensearch_operation`, and `opensearch_list_operations`. Mutation tools obey `allow_writes`, RBAC, connection ACLs, and capability gating exactly like REST and CLI calls. Existing SQL-only stores expose the unchanged SQL tool set.
+
 ## Refresh behavior
 
 Saving a connection in the TUI or CLI writes the store and immediately applies the saved revision to the daemon. A successful save therefore increments the generation without a separate refresh step. If the apply fails, the TUI reports it and leaves the change marked as unapplied so `r` can retry; the CLI returns an error saying the save succeeded but the daemon was not updated.
@@ -309,13 +454,16 @@ go test -tags=integration ./...
 
 - Personal edition daemon tokens live in `~/.querion/tokens.json` at `0600` (override with `QUERION_TOKEN_FILE`) and are written atomically; corrupt files are reported rather than overwritten. The daemon descriptor carries only the token generation. Commercial edition does not write Personal tokens: MCP uses per-user `client_id`/`client_secret` credentials (stored server-side as SHA-256 hashes, shown once), and control endpoints require `QUERION_TOKEN`.
 - The default SQLite store is plaintext at `0600`. Enable encryption when the database may be backed up, synced, or read by another OS user. Encryption protects profile payloads at rest; it does not stop malware running as you, which can ask the local key file or the daemon.
-- Inline plaintext passwords require an explicit per-entry confirmation. Prefer `${ENV}` or Secrets Manager references.
+- Inline plaintext passwords require an explicit per-entry confirmation. Prefer `${ENV}` or Secrets Manager references. OpenSearch API keys are treated as inline secrets: they are encrypted/redacted in store snapshots, omitted from state/profile APIs, and never returned in plaintext.
+- OpenSearch connection policy (`allow_writes`) is enforced locally before RBAC, capability discovery, or any HTTP request to OpenSearch. Blocked mutations and denied/unknown capability attempts are written to audit/execution history; native OpenSearch permissions are additionally enforced by the cluster.
 - MCP transcripts may contain query results; treat dev databases accordingly.
 - The web dashboard login URL contains a single-use token; keep it private. The session cookie is `HttpOnly` and same-origin, mutating requests require the `X-Querion-UI` header, and the exact host/port must match the configured listener. Avoid wildcard binds unless you intentionally expose the daemon and dashboard to other hosts on the network.
 
 ## Architecture and extending
 
 Querion composes three independent axes: **driver**, **authentication strategy**, and **transport**, with TLS as a driver input. The manager opens a transport, authenticates, then calls the driver; it does not contain per-cloud connection logic.
+
+All provider-specific code now lives under `internal/integrations/` (`database/postgres`, `database/auth/password`, `database/transport/direct`, `search/opensearch`, and `cloud/aws/*`). Shared integration contracts, data models, the canonical audit event schema, centralized authorization/access-mode policy, capability registry, configuration helpers, common error model, and integration registry live under `internal/common/`. See [`internal/common/README.md`](internal/common/README.md) and [`internal/integrations/README.md`](internal/integrations/README.md) for ownership rules, contracts, audit/authorization lifecycle, and the process for adding a new integration. Connection write policy remains the persisted `allow_writes` boolean; read-only/read-write access modes are derived from it, and mutations are denied before provider I/O on read-only connections.
 
 The web dashboard source lives in `frontend/` (React, TypeScript, Vite). Vite builds production assets into `internal/ui/dist`, and `internal/ui/embed.go` embeds that directory with `go:embed`. When `server.Options{UI: true}` is set, `internal/server` creates the dashboard server and calls `webui.Register(mux)` on the daemon's existing `http.ServeMux`, so the UI, MCP endpoint, `/health`, and control API share one listener, authentication model, host guard, and shutdown lifecycle. `querion ui` and `querion serve --ui` both set this option; other daemon entry points do not.
 

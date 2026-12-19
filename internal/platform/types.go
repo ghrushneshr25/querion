@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/databahn/querion/internal/common/audit"
 	"github.com/google/uuid"
 )
 
@@ -108,26 +109,10 @@ type ExecutionRecord struct {
 	QueryTextRestricted bool            `json:"query_text_restricted,omitempty"`
 }
 
-type AuditEvent struct {
-	EventID           uuid.UUID       `json:"event_id"`
-	Timestamp         time.Time       `json:"timestamp"`
-	EventType         string          `json:"event_type"`
-	Operation         string          `json:"operation"`
-	Status            string          `json:"status"`
-	DurationMS        *int64          `json:"duration_ms,omitempty"`
-	Protocol          string          `json:"protocol"`
-	ActorType         string          `json:"actor_type"`
-	Subject           string          `json:"subject,omitempty"`
-	ClientID          string          `json:"client_id,omitempty"`
-	InstanceID        uuid.UUID       `json:"instance_id"`
-	SourceIP          string          `json:"source_ip,omitempty"`
-	UserAgent         string          `json:"user_agent,omitempty"`
-	ClientFingerprint string          `json:"client_fingerprint,omitempty"`
-	RequestID         *uuid.UUID      `json:"request_id,omitempty"`
-	ExecutionID       *uuid.UUID      `json:"execution_id,omitempty"`
-	ConnectionID      string          `json:"connection_id,omitempty"`
-	Metadata          json.RawMessage `json:"metadata,omitempty"`
-}
+// AuditEvent is the canonical common audit event schema. The type alias keeps
+// platform persistence and activity APIs source-compatible while migrations
+// move every integration onto internal/common/audit.
+type AuditEvent = audit.Event
 
 type Overview struct {
 	TotalConnections      int              `json:"total_connections"`
@@ -153,6 +138,7 @@ type RequestFilter struct {
 	ConnectionID     string
 	SourceIP         string
 	EventType        string
+	EventTypes       []string
 	Operation        string
 	Status           string
 	RequestID        string

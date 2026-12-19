@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/databahn/querion/internal/common/audit"
 	"github.com/google/uuid"
 )
 
@@ -40,7 +41,9 @@ type RetentionResult struct {
 	Batches           int       `json:"batches"`
 }
 
-// AppendAudit inserts an append-only audit event.
+// AppendAudit inserts an append-only audit event using the common audit
+// schema. It implements audit.Persister and preserves compatibility with the
+// original flat columns while recording normalized fields.
 func (a *App) AppendAudit(ctx context.Context, ev AuditEvent) error {
 	if ev.EventID == uuid.Nil {
 		ev.EventID = uuid.New()
@@ -56,8 +59,21 @@ func (a *App) AppendAudit(ctx context.Context, ev AuditEvent) error {
 		ev.Subject = "system"
 		ev.ClientID = "querion"
 	}
+	ev = audit.Normalize(ev)
 	if len(ev.Metadata) == 0 {
 		ev.Metadata = json.RawMessage(`{}`)
+	}
+	authRaw := json.RawMessage(`{}`)
+	if ev.Authorization != nil {
+		if b, err := json.Marshal(ev.Authorization); err == nil {
+			authRaw = b
+		}
+	}
+	extRaw := json.RawMessage(`{}`)
+	if len(ev.Extended) > 0 {
+		if b, err := json.Marshal(ev.Extended); err == nil {
+			extRaw = b
+		}
 	}
 	var reqID, execID any
 	if ev.RequestID != nil {
@@ -68,12 +84,25 @@ func (a *App) AppendAudit(ctx context.Context, ev AuditEvent) error {
 	}
 	_, err := a.S.Pool.Exec(ctx, `INSERT INTO audit_events
 		(event_id, timestamp, event_type, operation, status, duration_ms, protocol, actor_type, subject, client_id,
-		 instance_id, source_ip, user_agent, client_fingerprint, request_id, execution_id, connection_id, metadata)
-		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULLIF($12,'')::inet,$13,$14,$15,$16,NULLIF($17,''),$18)`,
+		 instance_id, source_ip, user_agent, client_fingerprint, request_id, execution_id, connection_id, metadata,
+		 audit_schema_version, event_version, correlation_id, integration_category, integration_type, provider,
+		 connection_name, operation_id, operation_name, operation_category, resource, action, error_code,
+		 error_message, authorization, extended)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULLIF($12,'')::inet,$13,$14,$15,$16,NULLIF($17,''),$18,
+		 $19,$20,NULLIF($21,''),NULLIF($22,''),NULLIF($23,''),NULLIF($24,''),NULLIF($25,''),NULLIF($26,''),
+		 NULLIF($27,''),NULLIF($28,''),NULLIF($29,''),NULLIF($30,''),NULLIF($31,''),NULLIF($32,''),$33,$34)`,
 		ev.EventID, ev.Timestamp, ev.EventType, ev.Operation, ev.Status, ev.DurationMS, ev.Protocol,
 		ev.ActorType, ev.Subject, ev.ClientID, ev.InstanceID, ev.SourceIP, ev.UserAgent, ev.ClientFingerprint,
-		reqID, execID, ev.ConnectionID, ev.Metadata)
+		reqID, execID, ev.ConnectionID, ev.Metadata,
+		ev.AuditSchemaVersion, ev.EventVersion, ev.CorrelationID, ev.IntegrationCategory, ev.IntegrationType, ev.Provider,
+		ev.ConnectionName, ev.OperationID, ev.OperationName, ev.OperationCategory, ev.Resource, ev.Action, ev.ErrorCode,
+		ev.ErrorMessage, authRaw, extRaw)
 	return err
+}
+
+// Persist implements the common audit.Persister interface.
+func (a *App) Persist(ctx context.Context, ev audit.Event) error {
+	return a.AppendAudit(ctx, ev)
 }
 
 func (a *App) AuditActor(ctx context.Context, actor Actor, protocol, eventType, operation, status, requestID string, connectionID, metadata string) {
@@ -497,6 +526,8 @@ func (a *App) ListAudit(ctx context.Context, f RequestFilter) (Page[AuditEvent],
 	}
 	if f.EventType != "" {
 		add("event_type = $%d", f.EventType)
+	} else if len(f.EventTypes) > 0 {
+		add("event_type = ANY($%d)", f.EventTypes)
 	}
 	if f.Operation != "" {
 		add("operation = $%d", f.Operation)
@@ -535,7 +566,12 @@ func (a *App) ListAudit(ctx context.Context, f RequestFilter) (Page[AuditEvent],
 	args = append(args, f.Limit+1)
 	q := fmt.Sprintf(`SELECT event_id, timestamp, event_type, operation, status, duration_ms, protocol, actor_type,
 		COALESCE(subject,''), COALESCE(client_id,''), instance_id, COALESCE(source_ip::text,''), COALESCE(user_agent,''),
-		COALESCE(client_fingerprint,''), request_id, execution_id, COALESCE(connection_id,''), metadata
+		COALESCE(client_fingerprint,''), request_id, execution_id, COALESCE(connection_id,''), metadata,
+		COALESCE(audit_schema_version,'1.0'), COALESCE(event_version,1), COALESCE(correlation_id,''),
+		COALESCE(integration_category,''), COALESCE(integration_type,''), COALESCE(provider,''),
+		COALESCE(connection_name,''), COALESCE(operation_id,''), COALESCE(operation_name,''),
+		COALESCE(operation_category,''), COALESCE(resource,''), COALESCE(action,''), COALESCE(error_code,''),
+		COALESCE(error_message,''), COALESCE(authorization,'{}'::jsonb), COALESCE(extended,'{}'::jsonb)
 		FROM audit_events WHERE %s ORDER BY timestamp DESC, event_id DESC LIMIT $%d`, strings.Join(where, " AND "), len(args))
 	rows, err := a.S.Pool.Query(ctx, q, args...)
 	if err != nil {
@@ -545,11 +581,28 @@ func (a *App) ListAudit(ctx context.Context, f RequestFilter) (Page[AuditEvent],
 	out := Page[AuditEvent]{Items: []AuditEvent{}}
 	for rows.Next() {
 		var r AuditEvent
+		var authRaw, extRaw json.RawMessage
 		if err := rows.Scan(&r.EventID, &r.Timestamp, &r.EventType, &r.Operation, &r.Status, &r.DurationMS, &r.Protocol,
 			&r.ActorType, &r.Subject, &r.ClientID, &r.InstanceID, &r.SourceIP, &r.UserAgent,
-			&r.ClientFingerprint, &r.RequestID, &r.ExecutionID, &r.ConnectionID, &r.Metadata); err != nil {
+			&r.ClientFingerprint, &r.RequestID, &r.ExecutionID, &r.ConnectionID, &r.Metadata,
+			&r.AuditSchemaVersion, &r.EventVersion, &r.CorrelationID, &r.IntegrationCategory, &r.IntegrationType, &r.Provider,
+			&r.ConnectionName, &r.OperationID, &r.OperationName, &r.OperationCategory, &r.Resource, &r.Action, &r.ErrorCode,
+			&r.ErrorMessage, &authRaw, &extRaw); err != nil {
 			return out, err
 		}
+		if len(authRaw) > 0 {
+			var auth audit.AuthorizationInfo
+			if json.Unmarshal(authRaw, &auth) == nil && (auth.Decision != "" || auth.RequestedOperation != "" || auth.ConfiguredAccessMode != "" || auth.Allowed) {
+				r.Authorization = &auth
+			}
+		}
+		if len(extRaw) > 0 && string(extRaw) != "{}" {
+			var ext map[string]any
+			if json.Unmarshal(extRaw, &ext) == nil && len(ext) > 0 {
+				r.Extended = ext
+			}
+		}
+		r = audit.Normalize(r)
 		out.Items = append(out.Items, r)
 	}
 	if err := rows.Err(); err != nil {

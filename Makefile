@@ -1,4 +1,4 @@
-.PHONY: build frontend frontend-install test clean
+.PHONY: build frontend frontend-install test clean docker-build
 
 BINARY ?= bin/querion
 
@@ -18,3 +18,6 @@ test:
 
 clean:
 	rm -rf bin
+
+docker-build:
+	docker build -t querion:local .

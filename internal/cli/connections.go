@@ -13,6 +13,7 @@ import (
 	"github.com/databahn/querion/internal/config"
 	"github.com/databahn/querion/internal/control"
 	"github.com/databahn/querion/internal/db"
+	"github.com/databahn/querion/internal/integrations/search/opensearch"
 	"github.com/databahn/querion/internal/store"
 	"github.com/spf13/cobra"
 )
@@ -39,6 +40,9 @@ func (r *root) connectionsListCmd() *cobra.Command {
 			Name               string `json:"name"`
 			Engine             string `json:"engine"`
 			Database           string `json:"database"`
+			Endpoint           string `json:"endpoint,omitempty"`
+			DeploymentType     string `json:"deployment_type,omitempty"`
+			AuthType           string `json:"auth_type,omitempty"`
 			AllowWrites        bool   `json:"allow_writes"`
 			MaxRows            int    `json:"max_rows"`
 			SSLMode            string `json:"sslmode"`
@@ -49,13 +53,22 @@ func (r *root) connectionsListCmd() *cobra.Command {
 		out := make([]row, 0, len(snap.Config.Profiles))
 		for _, p := range snap.Config.Profiles {
 			fp, _ := store.Fingerprint(&p)
-			out = append(out, row{p.ID, p.Name, p.EngineName(), p.Connection.Database, p.AllowWrites, p.MaxRows, p.Connection.SSLMode, p.Credentials.Provider, store.HasInlineSecret(p), fp})
+			out = append(out, row{
+				ID: p.ID, Name: p.Name, Engine: p.EngineName(), Database: p.Connection.Database,
+				Endpoint: p.Connection.Endpoint, DeploymentType: p.Connection.DeploymentType, AuthType: p.Connection.AuthType,
+				AllowWrites: p.AllowWrites, MaxRows: p.MaxRows, SSLMode: p.Connection.SSLMode,
+				CredentialProvider: p.Credentials.Provider, HasInlinePassword: store.HasInlineSecret(p), Fingerprint: fp,
+			})
 		}
 		if r.json {
 			return writeJSON(r.stdout, map[string]any{"connections": out, "state": snap.State, "revision": snap.Revision})
 		}
 		for _, x := range out {
-			fmt.Fprintf(r.stdout, "%-32s %-20s %-10s %-20s writes=%-5v max_rows=%-5d ssl=%-10s inline_password=%v\n", x.ID, x.Name, x.Engine, x.Database, x.AllowWrites, x.MaxRows, x.SSLMode, x.HasInlinePassword)
+			target := x.Database
+			if x.Engine == config.EngineOpenSearch {
+				target = x.Endpoint
+			}
+			fmt.Fprintf(r.stdout, "%-32s %-20s %-10s %-30s allow_writes=%-5v max_rows=%-5d ssl=%-10s inline_secret=%v\n", x.ID, x.Name, x.Engine, target, x.AllowWrites, x.MaxRows, x.SSLMode, x.HasInlinePassword)
 		}
 		return nil
 	}}
@@ -83,6 +96,14 @@ func (r *root) connectionsShowCmd() *cobra.Command {
 			"credential_provider": p.Credentials.Provider, "has_inline_password": store.HasInlineSecret(*p),
 			"aws": p.AWS != nil,
 		}
+		if p.IsOpenSearch() {
+			out["endpoint"] = p.Connection.Endpoint
+			out["deployment_type"] = p.Connection.DeploymentType
+			out["auth_type"] = p.Connection.AuthType
+			out["request_timeout_seconds"] = p.Connection.RequestTimeoutSeconds
+			out["connection_timeout_seconds"] = p.Connection.ConnectionTimeoutSeconds
+			out["tls_insecure_skip_verify"] = p.Connection.TLSInsecureSkipVerify
+		}
 		if r.json {
 			return writeJSON(r.stdout, out)
 		}
@@ -92,8 +113,9 @@ func (r *root) connectionsShowCmd() *cobra.Command {
 
 func (r *root) connectionsAddCmd() *cobra.Command {
 	var name, host, database, user, passwordEnv, sslmode, fromJSON string
-	var port, maxRows int
-	var allowWrites, skipTest bool
+	var engine, endpoint, deploymentType, authType, apiKeyEnv, awsProfile, awsRegion string
+	var port, maxRows, requestTimeout, connectionTimeout int
+	var allowWrites, skipTest, tlsInsecureSkipVerify bool
 	cmd := &cobra.Command{Use: "add", Short: "Add a connection", RunE: func(cmd *cobra.Command, args []string) error {
 		var p config.Profile
 		if fromJSON != "" {
@@ -113,6 +135,42 @@ func (r *root) connectionsAddCmd() *cobra.Command {
 					return fmt.Errorf("inline plaintext requires an interactive per-profile confirmation")
 				}
 			}
+		} else if engine == config.EngineOpenSearch {
+			if name == "" || endpoint == "" {
+				return fmt.Errorf("--name and --endpoint are required for OpenSearch connections")
+			}
+			p = config.Profile{
+				Name: name,
+				Connection: config.Connection{
+					Engine:                   config.EngineOpenSearch,
+					Endpoint:                 endpoint,
+					DeploymentType:           deploymentType,
+					AuthType:                 authType,
+					User:                     user,
+					RequestTimeoutSeconds:    requestTimeout,
+					ConnectionTimeoutSeconds: connectionTimeout,
+					TLSInsecureSkipVerify:    tlsInsecureSkipVerify,
+				},
+				Credentials: config.Credentials{Provider: "inline"},
+				AllowWrites: allowWrites,
+				MaxRows:     maxRows,
+			}
+			switch authType {
+			case config.AuthTypeBasic:
+				if passwordEnv == "" {
+					return fmt.Errorf("--password-env is required for OpenSearch basic authentication")
+				}
+				p.Credentials.Password = envRef(passwordEnv)
+			case config.AuthTypeAPIKey:
+				if apiKeyEnv == "" {
+					return fmt.Errorf("--api-key-env is required for OpenSearch API key authentication")
+				}
+				p.Credentials.APIKey = envRef(apiKeyEnv)
+			case config.AuthTypeSigV4:
+				p.AWS = &config.AWSConfig{Profile: awsProfile, Region: awsRegion}
+				p.Credentials.Region = awsRegion
+				p.Credentials.Profile = awsProfile
+			}
 		} else {
 			if name == "" || database == "" {
 				return fmt.Errorf("--name and --database are required")
@@ -125,7 +183,7 @@ func (r *root) connectionsAddCmd() *cobra.Command {
 				MaxRows:     maxRows,
 			}
 			if passwordEnv != "" {
-				p.Credentials.Password = "${" + passwordEnv + "}"
+				p.Credentials.Password = envRef(passwordEnv)
 			}
 		}
 		if skipTest {
@@ -168,13 +226,31 @@ func (r *root) connectionsAddCmd() *cobra.Command {
 	cmd.Flags().IntVar(&maxRows, "max-rows", 1000, "row cap")
 	cmd.Flags().StringVar(&fromJSON, "from-json", "", "read a full profile JSON from a file or -")
 	cmd.Flags().BoolVar(&skipTest, "skip-test", false, "save without validating the connection")
+	cmd.Flags().StringVar(&engine, "engine", "postgres", "connection engine: postgres or opensearch")
+	cmd.Flags().StringVar(&endpoint, "endpoint", "", "OpenSearch endpoint URL")
+	cmd.Flags().StringVar(&deploymentType, "deployment-type", config.DeploymentSelfManaged, "OpenSearch deployment type: self_managed, aws_service, or aws_serverless")
+	cmd.Flags().StringVar(&authType, "auth-type", config.AuthTypeNone, "OpenSearch authentication type: none, basic, api_key, or aws_sigv4")
+	cmd.Flags().StringVar(&apiKeyEnv, "api-key-env", "", "environment variable containing the OpenSearch API key")
+	cmd.Flags().StringVar(&awsProfile, "aws-profile", "", "AWS shared profile for SigV4")
+	cmd.Flags().StringVar(&awsRegion, "aws-region", "", "AWS region for SigV4")
+	cmd.Flags().IntVar(&requestTimeout, "request-timeout", 30, "request timeout in seconds")
+	cmd.Flags().IntVar(&connectionTimeout, "connection-timeout", 10, "connection timeout in seconds")
+	cmd.Flags().BoolVar(&tlsInsecureSkipVerify, "tls-insecure-skip-verify", false, "skip OpenSearch TLS certificate verification")
 	return cmd
+}
+
+func envRef(value string) string {
+	if strings.HasPrefix(value, "${") && strings.HasSuffix(value, "}") {
+		return value
+	}
+	return "${" + value + "}"
 }
 
 func (r *root) connectionsEditCmd() *cobra.Command {
 	var host, database, user, passwordEnv, sslmode, fromJSON string
-	var port, maxRows int
-	var allowWrites bool
+	var endpoint, deploymentType, authType, apiKeyEnv, awsProfile, awsRegion string
+	var port, maxRows, requestTimeout, connectionTimeout int
+	var allowWrites, tlsInsecureSkipVerify bool
 	cmd := &cobra.Command{Use: "edit <name>", Short: "Edit a connection", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		st, closeStore, err := openStore()
 		if err != nil {
@@ -244,6 +320,43 @@ func (r *root) connectionsEditCmd() *cobra.Command {
 					draft.Credentials.Password = "${" + passwordEnv + "}"
 				}
 			}
+			if cmd.Flags().Changed("endpoint") {
+				draft.Connection.Endpoint = endpoint
+			}
+			if cmd.Flags().Changed("deployment-type") {
+				draft.Connection.DeploymentType = deploymentType
+			}
+			if cmd.Flags().Changed("auth-type") {
+				draft.Connection.AuthType = authType
+			}
+			if cmd.Flags().Changed("api-key-env") {
+				draft.Credentials.Provider = "inline"
+				if apiKeyEnv == "" {
+					draft.Credentials.APIKey = ""
+				} else {
+					draft.Credentials.APIKey = envRef(apiKeyEnv)
+				}
+			}
+			if cmd.Flags().Changed("aws-profile") || cmd.Flags().Changed("aws-region") {
+				if draft.AWS == nil {
+					draft.AWS = &config.AWSConfig{}
+				}
+				if cmd.Flags().Changed("aws-profile") {
+					draft.AWS.Profile = awsProfile
+				}
+				if cmd.Flags().Changed("aws-region") {
+					draft.AWS.Region = awsRegion
+				}
+			}
+			if cmd.Flags().Changed("request-timeout") {
+				draft.Connection.RequestTimeoutSeconds = requestTimeout
+			}
+			if cmd.Flags().Changed("connection-timeout") {
+				draft.Connection.ConnectionTimeoutSeconds = connectionTimeout
+			}
+			if cmd.Flags().Changed("tls-insecure-skip-verify") {
+				draft.Connection.TLSInsecureSkipVerify = tlsInsecureSkipVerify
+			}
 		}
 		if store.HasInlineSecret(draft) {
 			ok, err := r.confirmInline(draft.Name)
@@ -284,9 +397,18 @@ func (r *root) connectionsEditCmd() *cobra.Command {
 	cmd.Flags().StringVar(&user, "user", "", "database user")
 	cmd.Flags().StringVar(&passwordEnv, "password-env", "", "environment variable containing the password; empty clears it")
 	cmd.Flags().StringVar(&sslmode, "sslmode", "", "PostgreSQL sslmode")
-	cmd.Flags().BoolVar(&allowWrites, "allow-writes", false, "allow DML")
+	cmd.Flags().BoolVar(&allowWrites, "allow-writes", false, "allow DML/mutations (same as OpenSearch read & write mode)")
 	cmd.Flags().IntVar(&maxRows, "max-rows", 0, "row cap")
 	cmd.Flags().StringVar(&fromJSON, "from-json", "", "read a full replacement profile JSON from a file or -")
+	cmd.Flags().StringVar(&endpoint, "endpoint", "", "OpenSearch endpoint URL")
+	cmd.Flags().StringVar(&deploymentType, "deployment-type", "", "OpenSearch deployment type")
+	cmd.Flags().StringVar(&authType, "auth-type", "", "OpenSearch authentication type")
+	cmd.Flags().StringVar(&apiKeyEnv, "api-key-env", "", "environment variable containing the OpenSearch API key")
+	cmd.Flags().StringVar(&awsProfile, "aws-profile", "", "AWS shared profile for SigV4")
+	cmd.Flags().StringVar(&awsRegion, "aws-region", "", "AWS region for SigV4")
+	cmd.Flags().IntVar(&requestTimeout, "request-timeout", 0, "request timeout in seconds")
+	cmd.Flags().IntVar(&connectionTimeout, "connection-timeout", 0, "connection timeout in seconds")
+	cmd.Flags().BoolVar(&tlsInsecureSkipVerify, "tls-insecure-skip-verify", false, "skip OpenSearch TLS certificate verification")
 	return cmd
 }
 
@@ -390,6 +512,13 @@ func (r *root) validateDraft(ctx context.Context, p config.Profile) (*control.Te
 		return nil, false, err
 	}
 	start := time.Now()
+	if p.IsOpenSearch() {
+		result, err := opensearch.TestProfile(ctx, p)
+		if err != nil {
+			return nil, true, fmt.Errorf("local test (non-authoritative): %w", err)
+		}
+		return &control.TestResult{Name: p.Name, Draft: true, OK: true, LatencyMS: result.LatencyMS}, true, nil
+	}
 	if err := db.TestProfile(ctx, p, nil, nil); err != nil {
 		return nil, true, fmt.Errorf("local test (non-authoritative): %w", err)
 	}
@@ -428,6 +557,17 @@ func (r *root) connectionsTestCmd() *cobra.Command {
 		p, ok := snap.Config.ProfileByName(args[0])
 		if !ok {
 			return fmt.Errorf("unknown profile %q", args[0])
+		}
+		if p.IsOpenSearch() {
+			result, err := opensearch.TestProfile(ctx, *p)
+			if err != nil {
+				return fmt.Errorf("local test (non-authoritative): %w", err)
+			}
+			if r.json {
+				return writeJSON(r.stdout, result)
+			}
+			fmt.Fprintf(r.stdout, "local test (non-authoritative): ok latency=%dms\n", result.LatencyMS)
+			return nil
 		}
 		if err := db.TestProfile(ctx, *p, nil, nil); err != nil {
 			return fmt.Errorf("local test (non-authoritative): %w", err)

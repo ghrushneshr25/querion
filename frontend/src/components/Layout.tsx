@@ -4,6 +4,7 @@ import { useAuth } from "../auth/AuthContext";
 import { useApp } from "../context";
 import { roleLabel } from "../format";
 import ThemeToggle from "./ThemeToggle";
+import { APP_VERSION } from "../version";
 
 function Icon({ name }: { name: string }) {
   const paths: Record<string, string> = {
@@ -258,7 +259,7 @@ export default function Layout() {
 
         <footer className="footer">
           <span>Querion web dashboard</span>
-          <span>Same-origin API · authenticated session · v0.2.0</span>
+          <span>Same-origin API · authenticated session · {`v${APP_VERSION}`}</span>
         </footer>
       </div>
 

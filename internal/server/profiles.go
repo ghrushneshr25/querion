@@ -8,7 +8,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/databahn/querion/internal/apperrors"
+	apperrors "github.com/databahn/querion/internal/common/errors"
 	"github.com/databahn/querion/internal/config"
 	"github.com/databahn/querion/internal/control"
 	"github.com/databahn/querion/internal/store"
@@ -84,6 +84,7 @@ func securityChanged(a, b config.Profile) bool {
 		return true
 	}
 	if a.Credentials.Provider != b.Credentials.Provider || a.Credentials.Password != b.Credentials.Password ||
+		a.Credentials.APIKey != b.Credentials.APIKey ||
 		a.Credentials.SecretID != b.Credentials.SecretID || a.Credentials.Profile != b.Credentials.Profile ||
 		a.Credentials.Region != b.Credentials.Region || a.Credentials.UsernameField != b.Credentials.UsernameField ||
 		a.Credentials.PasswordField != b.Credentials.PasswordField || a.Credentials.VersionStage != b.Credentials.VersionStage {
@@ -92,15 +93,20 @@ func securityChanged(a, b config.Profile) bool {
 	ac, bc := a.Connection, b.Connection
 	return ac.Host != bc.Host || ac.Port != bc.Port || ac.Database != bc.Database || ac.User != bc.User ||
 		ac.SSLMode != bc.SSLMode || ac.SSLRootCert != bc.SSLRootCert || ac.SSLCert != bc.SSLCert || ac.SSLKey != bc.SSLKey ||
-		ac.AllowInsecureTunnelTLS != bc.AllowInsecureTunnelTLS || !sameJSON(a.AWS, b.AWS)
+		ac.AllowInsecureTunnelTLS != bc.AllowInsecureTunnelTLS ||
+		ac.Endpoint != bc.Endpoint || ac.DeploymentType != bc.DeploymentType || ac.AuthType != bc.AuthType ||
+		ac.RequestTimeoutSeconds != bc.RequestTimeoutSeconds || ac.ConnectionTimeoutSeconds != bc.ConnectionTimeoutSeconds ||
+		ac.TLSInsecureSkipVerify != bc.TLSInsecureSkipVerify || !sameJSON(a.AWS, b.AWS)
 }
 
 func PreflightEnv(cfg *config.Config) error {
 	for _, p := range cfg.Profiles {
-		for _, name := range envRefs(p.Credentials.Password) {
-			if _, ok := os.LookupEnv(name); !ok {
-				return apperrors.New(apperrors.KindCredentials, p.Name,
-					fmt.Sprintf("environment variable %s is not set in the daemon launch environment; export it and restart querion", name))
+		for _, value := range []string{p.Credentials.Password, p.Credentials.APIKey} {
+			for _, name := range envRefs(value) {
+				if _, ok := os.LookupEnv(name); !ok {
+					return apperrors.New(apperrors.KindCredentials, p.Name,
+						fmt.Sprintf("environment variable %s is not set in the daemon launch environment; export it and restart querion", name))
+				}
 			}
 		}
 	}

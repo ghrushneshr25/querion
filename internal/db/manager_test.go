@@ -10,8 +10,8 @@ import (
 	"time"
 
 	_ "github.com/databahn/querion/internal/builtin"
+	"github.com/databahn/querion/internal/common/registry"
 	"github.com/databahn/querion/internal/config"
-	"github.com/databahn/querion/internal/registry"
 )
 
 var registerFakeOnce sync.Once

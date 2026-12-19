@@ -10,8 +10,10 @@ import DetailField from "../components/DetailField";
 import { ForbiddenState } from "../components/States";
 import Tabs, { type TabItem } from "../components/Tabs";
 import { useApp } from "../context";
+import OpenSearchConnectionPage from "./OpenSearchConnectionPage";
 import { paramScalar } from "../format";
 import { ACCESS_LEVEL_LABELS, type AccessLevel } from "../types";
+import { APP_VERSION } from "../version";
 
 function caLabel(value: string | undefined): string {
   const source = (value || "").toLowerCase();
@@ -44,6 +46,10 @@ export default function ConnectionDetailPage() {
         </div>
       </section>
     );
+  }
+
+  if ((entry.profile.connection.engine || "postgres").toLowerCase() === "opensearch") {
+    return <OpenSearchConnectionPage entry={entry} />;
   }
 
   const p = entry.profile;
@@ -346,7 +352,7 @@ export default function ConnectionDetailPage() {
       ) : activeTab === "metrics" ? (
         <div className="empty-state">
           <span className="badge badge-muted">Reserved · v0.4</span>
-          <h3>Metrics are not available in v0.2.0</h3>
+          <h3>{`Metrics are not available in v${APP_VERSION}`}</h3>
           <p>
             Prometheus, OpenTelemetry, tracing and slow-query alerting are planned for
             v0.4. Use the Overview and Activity pages for current request and query

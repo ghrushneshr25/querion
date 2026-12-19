@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/databahn/querion/internal/registry"
+	"github.com/databahn/querion/internal/common/registry"
 )
 
 type fakeRows struct {

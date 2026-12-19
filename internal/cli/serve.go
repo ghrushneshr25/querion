@@ -15,6 +15,7 @@ import (
 	"github.com/databahn/querion/internal/db"
 	"github.com/databahn/querion/internal/edition"
 	"github.com/databahn/querion/internal/hostutil"
+	"github.com/databahn/querion/internal/integrations/search/opensearch"
 	"github.com/databahn/querion/internal/mcp"
 	"github.com/databahn/querion/internal/platform"
 	"github.com/databahn/querion/internal/server"
@@ -92,9 +93,12 @@ func runStdio(ctx context.Context) error {
 			return err
 		}
 		ctx = app.EnrichContext(ctx, actor, uuid.Nil)
+		ctx = platform.WithProtocol(ctx, "mcp")
 		manager := db.NewManagerFromConfig(snap.Config, nil, nil)
 		defer manager.Close()
-		return mcp.Run(ctx, manager)
+		osManager := opensearch.NewManager(app.Connections)
+		defer osManager.Close()
+		return mcp.Run(ctx, manager, osManager)
 	}
 	path, err := store.DefaultPath()
 	if err != nil {
@@ -116,7 +120,9 @@ func runStdio(ctx context.Context) error {
 	}
 	manager := db.NewManagerFromConfig(snap.Config, nil, nil)
 	defer manager.Close()
-	return mcp.Run(ctx, manager)
+	osManager := opensearch.NewManager(st)
+	defer osManager.Close()
+	return mcp.Run(ctx, manager, osManager)
 }
 
 func (r *root) uiCmd() *cobra.Command {

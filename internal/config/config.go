@@ -9,8 +9,24 @@ import (
 	"os"
 	"strings"
 
-	"github.com/databahn/querion/internal/registry"
-	"github.com/databahn/querion/internal/ssmparams"
+	"github.com/databahn/querion/internal/common/registry"
+	"github.com/databahn/querion/internal/integrations/cloud/aws/ssmparams"
+	osconfig "github.com/databahn/querion/internal/integrations/search/opensearch/config"
+)
+
+// EngineOpenSearch selects the OpenSearch HTTP/JSON adapter instead of a SQL
+// engine plugin.
+const EngineOpenSearch = "opensearch"
+
+const (
+	DeploymentSelfManaged   = osconfig.DeploymentSelfManaged
+	DeploymentAWSService    = osconfig.DeploymentAWSService
+	DeploymentAWSServerless = osconfig.DeploymentAWSServerless
+
+	AuthTypeNone   = osconfig.AuthTypeNone
+	AuthTypeBasic  = osconfig.AuthTypeBasic
+	AuthTypeAPIKey = osconfig.AuthTypeAPIKey
+	AuthTypeSigV4  = osconfig.AuthTypeSigV4
 )
 
 type Config struct {
@@ -48,12 +64,21 @@ type Connection struct {
 	SSLKey      string `json:"sslkey,omitempty"`
 
 	AllowInsecureTunnelTLS bool `json:"allow_insecure_tunnel_tls,omitempty"`
+
+	// OpenSearch connection settings.
+	Endpoint                 string `json:"endpoint,omitempty"`
+	DeploymentType           string `json:"deployment_type,omitempty"`
+	AuthType                 string `json:"auth_type,omitempty"`
+	RequestTimeoutSeconds    int    `json:"request_timeout_seconds,omitempty"`
+	ConnectionTimeoutSeconds int    `json:"connection_timeout_seconds,omitempty"`
+	TLSInsecureSkipVerify    bool   `json:"tls_insecure_skip_verify,omitempty"`
 }
 
 type Credentials struct {
 	Provider string `json:"provider"`
 
 	Password string `json:"password,omitempty"`
+	APIKey   string `json:"api_key,omitempty"`
 
 	SecretID      string `json:"secret_id,omitempty"`
 	Profile       string `json:"profile,omitempty"`
@@ -113,6 +138,14 @@ func (c *Config) Normalize() {
 		if p.AWS != nil && p.AWS.SSMTunnel != nil && p.AWS.SSMTunnel.DocumentName == "" {
 			p.AWS.SSMTunnel.DocumentName = ssmparams.DefaultDocument
 		}
+		if p.IsOpenSearch() {
+			settings := p.OpenSearchSettings()
+			settings.Normalize()
+			p.ApplyOpenSearchSettings(settings)
+			if p.Credentials.Provider == "" {
+				p.Credentials.Provider = "inline"
+			}
+		}
 	}
 }
 
@@ -166,7 +199,67 @@ func (p *Profile) EngineName() string {
 	return "postgres"
 }
 
+func (p *Profile) IsOpenSearch() bool {
+	return strings.EqualFold(p.EngineName(), EngineOpenSearch)
+}
+
+// WritesAllowed reports whether the effective connection policy permits
+// mutations. allow_writes is the shared permission for SQL and OpenSearch.
+func (p *Profile) WritesAllowed() bool { return p.AllowWrites }
+
+func (p *Profile) OpenSearchSettings() osconfig.Settings {
+	s := osconfig.Settings{
+		Endpoint:                 p.Connection.Endpoint,
+		DeploymentType:           p.Connection.DeploymentType,
+		AuthType:                 p.Connection.AuthType,
+		User:                     p.Connection.User,
+		Password:                 p.Credentials.Password,
+		APIKey:                   p.Credentials.APIKey,
+		AWSProfile:               p.Credentials.Profile,
+		Region:                   p.Credentials.Region,
+		RequestTimeoutSeconds:    p.Connection.RequestTimeoutSeconds,
+		ConnectionTimeoutSeconds: p.Connection.ConnectionTimeoutSeconds,
+		TLSInsecureSkipVerify:    p.Connection.TLSInsecureSkipVerify,
+	}
+	if p.AWS != nil {
+		s.AWSProfile = p.AWS.Profile
+		s.AWSRegion = p.AWS.Region
+	}
+	if s.Region == "" {
+		s.Region = s.AWSRegion
+	}
+	return s
+}
+
+func (p *Profile) ApplyOpenSearchSettings(s osconfig.Settings) {
+	p.Connection.Endpoint = s.Endpoint
+	p.Connection.DeploymentType = s.DeploymentType
+	p.Connection.AuthType = s.AuthType
+	p.Connection.User = s.User
+	p.Credentials.Password = s.Password
+	p.Credentials.APIKey = s.APIKey
+	p.Connection.RequestTimeoutSeconds = s.RequestTimeoutSeconds
+	p.Connection.ConnectionTimeoutSeconds = s.ConnectionTimeoutSeconds
+	p.Connection.TLSInsecureSkipVerify = s.TLSInsecureSkipVerify
+}
+
+func validateOpenSearchProfile(p *Profile) error {
+	s := p.OpenSearchSettings()
+	if p.AWS != nil {
+		if s.AWSProfile == "" && p.AWS.Profile != "" {
+			s.AWSProfile = p.AWS.Profile
+		}
+		if s.AWSRegion == "" {
+			s.AWSRegion = p.AWS.Region
+		}
+	}
+	return s.Validate(p.Name)
+}
+
 func validateProfile(p *Profile) error {
+	if p.IsOpenSearch() {
+		return validateOpenSearchProfile(p)
+	}
 	if p.Connection.Password != "" {
 		return fmt.Errorf("profile %q: connection.password is not allowed; use credentials", p.Name)
 	}

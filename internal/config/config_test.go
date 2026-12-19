@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	_ "github.com/databahn/querion/internal/plugin/authentication/awssecrets"
-	_ "github.com/databahn/querion/internal/plugin/authentication/password"
-	_ "github.com/databahn/querion/internal/plugin/driver/postgres"
+	_ "github.com/databahn/querion/internal/integrations/cloud/aws/secretsmanager"
+	_ "github.com/databahn/querion/internal/integrations/database/auth/password"
+	_ "github.com/databahn/querion/internal/integrations/database/postgres"
 )
 
 func writeConfig(t *testing.T, body string) string {
@@ -222,5 +222,49 @@ func TestResolveProfileNameSingle(t *testing.T) {
 	name, err := cfg.ResolveProfileName("")
 	if err != nil || name != "only" {
 		t.Fatalf("got %q %v", name, err)
+	}
+}
+
+func TestOpenSearchProfileValidationAndDefaults(t *testing.T) {
+	cfg := &Config{Profiles: []Profile{{
+		Name: "logs",
+		Connection: Connection{
+			Engine:   EngineOpenSearch,
+			Endpoint: "https://localhost:9200",
+		},
+		Credentials: Credentials{Provider: "inline"},
+		AllowWrites: true,
+	}}}
+	cfg.Normalize()
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid OpenSearch profile rejected: %v", err)
+	}
+	p := cfg.Profiles[0]
+	if p.Connection.DeploymentType != DeploymentSelfManaged || p.Connection.AuthType != AuthTypeNone {
+		t.Fatalf("defaults: %+v", p.Connection)
+	}
+	if p.Connection.RequestTimeoutSeconds != 30 || p.Connection.ConnectionTimeoutSeconds != 10 {
+		t.Fatalf("timeouts: %+v", p.Connection)
+	}
+	if !p.WritesAllowed() || !p.IsOpenSearch() {
+		t.Fatalf("policy = %v os=%v", p.WritesAllowed(), p.IsOpenSearch())
+	}
+
+	cases := []Profile{
+		{Name: "bad-endpoint", Connection: Connection{Engine: EngineOpenSearch, Endpoint: "ftp://x"}},
+		{Name: "embedded-creds", Connection: Connection{Engine: EngineOpenSearch, Endpoint: "https://u:p@x:9200"}},
+		{Name: "bad-deploy", Connection: Connection{Engine: EngineOpenSearch, Endpoint: "https://x", DeploymentType: "mars"}},
+		{Name: "basic-user", Connection: Connection{Engine: EngineOpenSearch, Endpoint: "https://x", AuthType: AuthTypeBasic}, Credentials: Credentials{Password: "p"}},
+		{Name: "basic-pass", Connection: Connection{Engine: EngineOpenSearch, Endpoint: "https://x", AuthType: AuthTypeBasic, User: "u"}},
+		{Name: "api-key", Connection: Connection{Engine: EngineOpenSearch, Endpoint: "https://x", AuthType: AuthTypeAPIKey}},
+		{Name: "sigv4-region", Connection: Connection{Engine: EngineOpenSearch, Endpoint: "https://x", AuthType: AuthTypeSigV4}},
+		{Name: "bad-auth", Connection: Connection{Engine: EngineOpenSearch, Endpoint: "https://x", AuthType: "kerberos"}},
+	}
+	for _, profile := range cases {
+		c := &Config{Profiles: []Profile{profile}}
+		c.Normalize()
+		if err := c.Validate(); err == nil {
+			t.Errorf("profile %s: expected validation error", profile.Name)
+		}
 	}
 }
