@@ -60,6 +60,9 @@ func (q *QueryService) ExecuteRead(ctx context.Context, in ExecuteReadInput) (*Q
 	defer release()
 	res, err := runSelect(ctx, sess.DB, name, sess.Profile.MaxRows, in.SQL)
 	if err != nil {
+		if db.IsConnectionError(err) {
+			q.DB.Invalidate(sess)
+		}
 		pe.finish(ctx, execFailureStatus(ctx), nil, nil, "database_error", err.Error())
 		return nil, err
 	}
@@ -95,6 +98,9 @@ func (q *QueryService) ExecuteWrite(ctx context.Context, in ExecuteWriteInput) (
 	defer release()
 	affected, err := sess.DB.Exec(ctx, in.SQL)
 	if err != nil {
+		if db.IsConnectionError(err) {
+			q.DB.Invalidate(sess)
+		}
 		pe.finish(ctx, execFailureStatus(ctx), nil, nil, "database_error", err.Error())
 		return nil, apperrors.New(apperrors.KindDatabase, name, err.Error())
 	}

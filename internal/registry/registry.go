@@ -145,6 +145,9 @@ type Endpoint struct {
 	RemoteHost string
 	RemotePort int
 	Stop       func() error
+	// Done, when non-nil, is closed when the transport's forwarding process
+	// exits or otherwise becomes unavailable.
+	Done <-chan struct{}
 }
 
 type TransportPlugin struct {
@@ -165,6 +168,12 @@ type TLSConfig struct {
 // TunnelRunner starts port-forward sessions used by transport plugins.
 type TunnelRunner interface {
 	Start(ctx context.Context, p TunnelProfile) (localPort int, stop func() error, err error)
+}
+
+// WatchedTunnelRunner is an optional extension for tunnel runners that can
+// report when a started tunnel ends. TunnelRunner remains the minimal contract.
+type WatchedTunnelRunner interface {
+	StartWatch(ctx context.Context, p TunnelProfile) (localPort int, stop func() error, done <-chan struct{}, err error)
 }
 
 type TunnelProfile struct {
