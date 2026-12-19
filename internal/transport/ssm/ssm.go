@@ -1,7 +1,6 @@
 package ssm
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -117,22 +116,37 @@ type processWait struct {
 	err  error
 }
 
+const maxCapturedOutput = 64 << 10
+
 // syncBuffer lets exec.Cmd write while readiness polling reads process output.
+// It retains only the most recent maxCapturedOutput bytes so long-lived
+// tunnels cannot grow memory without bound.
 type syncBuffer struct {
 	mu  sync.Mutex
-	buf bytes.Buffer
+	buf []byte
 }
 
 func (b *syncBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.buf.Write(p)
+	n := len(p)
+	if n >= maxCapturedOutput {
+		b.buf = append(b.buf[:0], p[n-maxCapturedOutput:]...)
+		return n, nil
+	}
+	b.buf = append(b.buf, p...)
+	if len(b.buf) > maxCapturedOutput {
+		excess := len(b.buf) - maxCapturedOutput
+		copy(b.buf, b.buf[excess:])
+		b.buf = b.buf[:maxCapturedOutput]
+	}
+	return n, nil
 }
 
 func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.buf.String()
+	return string(b.buf)
 }
 
 func readinessTimeout() time.Duration {

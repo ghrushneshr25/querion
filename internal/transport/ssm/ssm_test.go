@@ -96,6 +96,27 @@ func TestProcessOutput(t *testing.T) {
 	}
 }
 
+func TestSyncBufferRetainsOnlyTail(t *testing.T) {
+	var b syncBuffer
+	chunk := strings.Repeat("a", maxCapturedOutput)
+	_, _ = b.Write([]byte(chunk))
+	_, _ = b.Write([]byte("marker"))
+	got := b.String()
+	if len(got) != maxCapturedOutput {
+		t.Fatalf("captured length = %d, want %d", len(got), maxCapturedOutput)
+	}
+	if !strings.HasSuffix(got, "marker") {
+		t.Fatalf("tail was not retained: suffix=%q", got[len(got)-20:])
+	}
+	// A single write larger than the cap keeps only its final bytes.
+	var large syncBuffer
+	huge := strings.Repeat("x", maxCapturedOutput*2) + "END"
+	_, _ = large.Write([]byte(huge))
+	if got := large.String(); len(got) != maxCapturedOutput || !strings.HasSuffix(got, "END") {
+		t.Fatalf("large write captured len=%d suffix=%q", len(got), got[len(got)-5:])
+	}
+}
+
 func TestWaitForListenReadsOutputSafelyWhileWriterRuns(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

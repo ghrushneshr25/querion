@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,12 +25,65 @@ import (
 type HTTPServer struct {
 	App     *App
 	Control *control.Client
+	Logger  *log.Logger
 	host    string
 	port    string
 }
 
 func NewHTTPServer(app *App, cl *control.Client) *HTTPServer {
-	return &HTTPServer{App: app, Control: cl}
+	return &HTTPServer{App: app, Control: cl, Logger: log.Default()}
+}
+
+func (h *HTTPServer) logError(r *http.Request, operation string, err error) {
+	if err == nil {
+		return
+	}
+	logger := h.Logger
+	if logger == nil {
+		logger = log.Default()
+	}
+	if r != nil {
+		logger.Printf("platform %s %s (%s): %v", r.Method, r.URL.Path, operation, err)
+		return
+	}
+	logger.Printf("platform (%s): %v", operation, err)
+}
+
+// audit records an audit event and logs persistence failures with request
+// context instead of silently discarding them.
+func (h *HTTPServer) audit(r *http.Request, ev AuditEvent) {
+	if err := h.App.AppendAudit(r.Context(), ev); err != nil {
+		h.logError(r, "audit "+ev.Operation, err)
+	}
+}
+
+func (h *HTTPServer) writeInternalError(w http.ResponseWriter, r *http.Request, status int, code, message string, err error) {
+	h.logError(r, code, err)
+	writeError(w, status, code, message)
+}
+
+// clientErrorMessage keeps domain validation messages but hides database,
+// driver, and network error details from API clients.
+func clientErrorMessage(err error, fallback string) string {
+	if err == nil {
+		return fallback
+	}
+	type sqlStater interface{ SQLState() string }
+	var st sqlStater
+	if errors.As(err, &st) {
+		return fallback
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"pgx", "sqlstate", "dial tcp", "connection refused", "connection reset",
+		"i/o timeout", "no such host", "password authentication failed",
+		"failed to connect", "store locked", "store corrupt",
+	} {
+		if strings.Contains(msg, marker) {
+			return fallback
+		}
+	}
+	return sanitizeError(err.Error())
 }
 
 func (h *HTTPServer) SetAddress(host, port string) { h.host, h.port = host, port }
@@ -198,7 +252,7 @@ func (h *HTTPServer) requireAuth(fn func(http.ResponseWriter, *http.Request, Act
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		actor, raw, viaCookie, err := h.authenticateRequest(r)
 		if err != nil {
-			_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "auth", Operation: "api.authenticate", Status: "failure", Protocol: protocolFor(r),
+			h.audit(r, AuditEvent{EventType: "auth", Operation: "api.authenticate", Status: "failure", Protocol: protocolFor(r),
 				ActorType: "service_account", Subject: "anonymous", ClientID: "anonymous", SourceIP: clientMeta(r).SourceIP, UserAgent: clientMeta(r).UserAgent})
 			writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
 			return
@@ -233,7 +287,9 @@ func (h *HTTPServer) requireAuth(fn func(http.ResponseWriter, *http.Request, Act
 					status = "denied"
 				}
 			}
-			_ = h.App.FinishRequestBounded(ctx, reqID, actor, status, sw.status, "", code, details)
+			if err := h.App.FinishRequestBounded(ctx, reqID, actor, status, sw.status, "", code, details); err != nil {
+				h.logError(r, "finish_request", err)
+			}
 		}()
 		fn(sw, r, actor, raw, viaCookie)
 	})
@@ -273,7 +329,8 @@ func scopeDenied(w http.ResponseWriter, err error) bool {
 
 func (h *HTTPServer) requireScope(w http.ResponseWriter, r *http.Request, actor Actor, scope Capability) bool {
 	if err := h.App.Authz.Authorize(actor, scope, Resource{}); err != nil {
-		h.App.AuditActor(r.Context(), actor, protocolFor(r), "authorization", string(scope), "denied", "", "", `{}`)
+		h.audit(r, AuditEvent{EventType: "authorization", Operation: string(scope), Status: "denied", Protocol: protocolFor(r),
+			ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID})
 		return !scopeDenied(w, err)
 	}
 	return true
@@ -305,7 +362,10 @@ func (h *HTTPServer) handleAuthConfig(w http.ResponseWriter, r *http.Request, _ 
 		return
 	}
 	var users int
-	_ = h.App.S.Pool.QueryRow(r.Context(), `SELECT count(*) FROM users`).Scan(&users)
+	if err := h.App.S.Pool.QueryRow(r.Context(), `SELECT count(*) FROM users`).Scan(&users); err != nil {
+		h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
+		return
+	}
 	sso, ssoEnabled := h.App.ssoConfig()
 	out := map[string]any{
 		"edition": "commercial", "provider": "local", "auth_mode": "local",
@@ -352,15 +412,15 @@ func (h *HTTPServer) handleLocalLogin(w http.ResponseWriter, r *http.Request, _ 
 	}
 	raw, claims, err := h.App.LoginLocal(r.Context(), login, req.Password, clientMeta(r))
 	if err != nil {
-		_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "auth", Operation: "local.login", Status: "failure", Protocol: "http",
+		h.audit(r, AuditEvent{EventType: "auth", Operation: "local.login", Status: "failure", Protocol: "http",
 			ActorType: "service_account", Subject: "anonymous", ClientID: "local", SourceIP: clientMeta(r).SourceIP, UserAgent: clientMeta(r).UserAgent})
-		writeError(w, http.StatusUnauthorized, "unauthorized", err.Error())
+		writeError(w, http.StatusUnauthorized, "unauthorized", clientErrorMessage(err, "invalid credentials"))
 		return
 	}
-	h.setSessionCookie(w, raw)
-	_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "auth", Operation: "local.login", Status: "success", Protocol: "http",
+	h.audit(r, AuditEvent{EventType: "auth", Operation: "local.login", Status: "success", Protocol: "http",
 		ActorType: "user", Subject: claims.Subject, ClientID: "local", SourceIP: clientMeta(r).SourceIP, UserAgent: clientMeta(r).UserAgent,
 		Metadata: json.RawMessage(`{"roles":` + mustJSON(claims.Roles) + `}`)})
+	h.setSessionCookie(w, raw)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -399,16 +459,17 @@ func (h *HTTPServer) handleOIDC(w http.ResponseWriter, r *http.Request, _ Actor,
 		}
 		raw, claims, err := h.App.CompleteSSOLogin(r.Context(), slug, code, state, stateCookie, clientMeta(r))
 		if err != nil {
-			_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "auth", Operation: "sso.callback", Status: "failure", Protocol: "http",
+			h.logError(r, "sso.callback", err)
+			h.audit(r, AuditEvent{EventType: "auth", Operation: "sso.callback", Status: "failure", Protocol: "http",
 				ActorType: "service_account", Subject: "anonymous", ClientID: slug, SourceIP: clientMeta(r).SourceIP, UserAgent: clientMeta(r).UserAgent})
 			http.Redirect(w, r, "/login?error="+url.QueryEscape("SSO authentication failed"), http.StatusFound)
 			return
 		}
-		http.SetCookie(w, &http.Cookie{Name: "querion_auth_state", Value: "", Path: "/auth", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: h.App.Cfg.CookieSecure})
-		h.setSessionCookie(w, raw)
-		_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "auth", Operation: "sso.callback", Status: "success", Protocol: "http",
+		h.audit(r, AuditEvent{EventType: "auth", Operation: "sso.callback", Status: "success", Protocol: "http",
 			ActorType: "user", Subject: claims.Subject, ClientID: claims.ClientID, SourceIP: clientMeta(r).SourceIP, UserAgent: clientMeta(r).UserAgent,
 			Metadata: json.RawMessage(`{"roles":` + mustJSON(claims.Roles) + `}`)})
+		http.SetCookie(w, &http.Cookie{Name: "querion_auth_state", Value: "", Path: "/auth", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: h.App.Cfg.CookieSecure})
+		h.setSessionCookie(w, raw)
 		http.Redirect(w, r, "/", http.StatusFound)
 	default:
 		writeError(w, http.StatusNotFound, "not_found", "not found")
@@ -426,8 +487,10 @@ func (h *HTTPServer) handleLogout(w http.ResponseWriter, r *http.Request, actor 
 	}
 	actor, raw, _, err := h.authenticateRequest(r)
 	if err == nil && raw != "" {
-		_ = h.App.LogoutSession(r.Context(), raw)
-		_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "auth", Operation: "logout", Status: "success", Protocol: "http",
+		if err := h.App.LogoutSession(r.Context(), raw); err != nil {
+			h.logError(r, "logout", err)
+		}
+		h.audit(r, AuditEvent{EventType: "auth", Operation: "logout", Status: "success", Protocol: "http",
 			ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID, SourceIP: clientMeta(r).SourceIP, UserAgent: clientMeta(r).UserAgent})
 	}
 	http.SetCookie(w, &http.Cookie{Name: "querion_session", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: h.App.Cfg.CookieSecure})
@@ -579,13 +642,27 @@ func (h *HTTPServer) handleState(w http.ResponseWriter, r *http.Request, actor A
 	st := map[string]any{"encrypted": true}
 	daemon := map[string]any{"ok": false}
 	if err != nil {
+		h.logError(r, "state load", err)
 		st["state"] = "unavailable"
-		st["error"] = sanitizeError(err.Error())
+		st["error"] = "store unavailable"
 	} else {
 		st["state"] = snap.State
 		st["revision"] = snap.Revision
 		st["content_hash"] = snap.ContentHash
-		visible, _ := h.visibleProfiles(r.Context(), actor, snap.Config)
+		visible, err := h.visibleProfiles(r.Context(), actor, snap.Config)
+		if err != nil {
+			h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
+			return
+		}
+		ids := make([]string, 0, len(visible))
+		for _, p := range visible {
+			ids = append(ids, p.ID)
+		}
+		levels, err := h.App.ResolveConnectionAccessBatch(r.Context(), actor, ids)
+		if err != nil {
+			h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
+			return
+		}
 		entries := make([]map[string]any, 0, len(visible))
 		for _, p := range visible {
 			cp := *p
@@ -593,10 +670,12 @@ func (h *HTTPServer) handleState(w http.ResponseWriter, r *http.Request, actor A
 			if hasSecret {
 				cp.Credentials.Password = ""
 			}
-			level, _ := h.App.ResolveConnectionAccess(r.Context(), actor, cp.ID)
+			level := levels[cp.ID]
 			pm := map[string]any{}
 			if raw, err := json.Marshal(cp); err == nil {
 				_ = json.Unmarshal(raw, &pm)
+			} else {
+				h.logError(r, "state profile", err)
 			}
 			pm["access_level"] = string(level)
 			entries = append(entries, map[string]any{"profile": pm, "has_inline_secret": hasSecret, "access_level": string(level)})
@@ -610,7 +689,7 @@ func (h *HTTPServer) handleState(w http.ResponseWriter, r *http.Request, actor A
 			daemon = map[string]any{"ok": true, "generation": status.Generation, "version": status.Version,
 				"store_revision": status.StoreRevision, "store_state": status.StoreState}
 		} else {
-			daemon["error"] = sanitizeError(err.Error())
+			daemon["error"] = "daemon unavailable"
 		}
 	} else {
 		daemon["error"] = "daemon is not running"
@@ -666,7 +745,7 @@ func (h *HTTPServer) handleConnections(w http.ResponseWriter, r *http.Request, a
 			},
 		})
 		if err != nil {
-			h.writeStoreError(w, err)
+			h.writeStoreError(w, r, err)
 			return
 		}
 		h.afterSave(r, actor, "connection.add", req.Profile.ID, snap)
@@ -679,7 +758,7 @@ func (h *HTTPServer) handleConnections(w http.ResponseWriter, r *http.Request, a
 		}
 		current, err := h.App.Connections.Load()
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "store", err.Error())
+			h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
 			return
 		}
 		existing, ok := findProfile(current.Config, req.ProfileID, req.Profile.Name)
@@ -713,7 +792,7 @@ func (h *HTTPServer) handleConnections(w http.ResponseWriter, r *http.Request, a
 			},
 		})
 		if err != nil {
-			h.writeStoreError(w, err)
+			h.writeStoreError(w, r, err)
 			return
 		}
 		h.afterSave(r, actor, "connection.update", existing.ID, snap)
@@ -726,7 +805,7 @@ func (h *HTTPServer) handleConnections(w http.ResponseWriter, r *http.Request, a
 		}
 		current, err := h.App.Connections.Load()
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "store", err.Error())
+			h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
 			return
 		}
 		existing, ok := findProfile(current.Config, req.ProfileID, "")
@@ -756,7 +835,7 @@ func (h *HTTPServer) handleConnections(w http.ResponseWriter, r *http.Request, a
 			},
 		})
 		if err != nil {
-			h.writeStoreError(w, err)
+			h.writeStoreError(w, r, err)
 			return
 		}
 		h.afterSave(r, actor, "connection.delete", existing.ID, snap)
@@ -779,17 +858,18 @@ func findProfile(cfg *config.Config, id, name string) (*config.Profile, bool) {
 	return nil, false
 }
 
-func (h *HTTPServer) writeStoreError(w http.ResponseWriter, err error) {
+func (h *HTTPServer) writeStoreError(w http.ResponseWriter, r *http.Request, err error) {
 	var c *store.Conflict
 	if errors.As(err, &c) {
 		writeJSON(w, http.StatusConflict, map[string]any{"error": c.Error(), "code": "conflict", "revision": c.Revision, "profile": c.Profile})
 		return
 	}
-	writeError(w, http.StatusBadRequest, "validation", err.Error())
+	h.logError(r, "store", err)
+	writeError(w, http.StatusBadRequest, "validation", clientErrorMessage(err, "request could not be saved"))
 }
 
 func (h *HTTPServer) afterSave(r *http.Request, actor Actor, op, connectionID string, snap *store.Snapshot) {
-	_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "connection_management", Operation: op, Status: "success", Protocol: "http",
+	h.audit(r, AuditEvent{EventType: "connection_management", Operation: op, Status: "success", Protocol: "http",
 		ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID, ConnectionID: connectionID,
 		SourceIP: clientMeta(r).SourceIP, UserAgent: clientMeta(r).UserAgent,
 		Metadata: json.RawMessage(`{"revision":` + mustJSON(snap.Revision) + `}`)})
@@ -802,7 +882,8 @@ func (h *HTTPServer) respondSaved(w http.ResponseWriter, r *http.Request, actor 
 		defer cancel()
 		applied, err := h.Control.Apply(ctx, snap.Revision, snap.ContentHash)
 		if err != nil {
-			resp["apply_error"] = sanitizeError(err.Error())
+			h.logError(r, "apply", err)
+			resp["apply_error"] = "apply failed"
 		} else {
 			resp["applied"] = true
 			resp["generation"] = applied.Generation
@@ -834,7 +915,7 @@ func (h *HTTPServer) handleTest(w http.ResponseWriter, r *http.Request, actor Ac
 	} else {
 		snap, err := h.App.Connections.Load()
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "store", err.Error())
+			h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
 			return
 		}
 		existing, ok := findProfile(snap.Config, req.ProfileID, "")
@@ -867,7 +948,7 @@ func (h *HTTPServer) handleTest(w http.ResponseWriter, r *http.Request, actor Ac
 	defer cancel()
 	res, err := h.Control.Test(ctx, control.TestRequest{Name: p.Name, Draft: &p})
 	if err != nil {
-		out.Error = sanitizeError(err.Error())
+		out.Error = clientErrorMessage(err, "connection test failed")
 		out.LatencyMS = time.Since(start).Milliseconds()
 	} else {
 		out = *res
@@ -899,7 +980,7 @@ func (h *HTTPServer) handleApply(w http.ResponseWriter, r *http.Request, actor A
 	defer cancel()
 	applied, err := h.Control.Apply(ctx, req.Revision, req.ContentHash)
 	if err != nil {
-		writeError(w, http.StatusConflict, "conflict", sanitizeError(err.Error()))
+		writeError(w, http.StatusConflict, "conflict", clientErrorMessage(err, "conflict"))
 		return
 	}
 	writeJSON(w, http.StatusOK, applied)
@@ -912,7 +993,7 @@ func (h *HTTPServer) handleRoles(w http.ResponseWriter, r *http.Request, actor A
 	case http.MethodGet:
 		roles, err := h.App.ListRoles(r.Context())
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "store", err.Error())
+			h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": roles, "roles": roles})
@@ -931,10 +1012,10 @@ func (h *HTTPServer) handleRoles(w http.ResponseWriter, r *http.Request, actor A
 		}
 		role, err := h.App.CreateRole(r.Context(), req.Name, req.Description, req.Scopes)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "validation", err.Error())
+			writeError(w, http.StatusBadRequest, "validation", clientErrorMessage(err, "validation failed"))
 			return
 		}
-		_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "configuration", Operation: "role.create", Status: "success", Protocol: "http",
+		h.audit(r, AuditEvent{EventType: "configuration", Operation: "role.create", Status: "success", Protocol: "http",
 			ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID, Metadata: json.RawMessage(`{"role":` + mustJSON(role.Name) + `}`)})
 		writeJSON(w, http.StatusCreated, role)
 	default:
@@ -970,18 +1051,18 @@ func (h *HTTPServer) handleRoleByName(w http.ResponseWriter, r *http.Request, ac
 		}
 		role, err := h.App.UpdateRole(r.Context(), name, req.Description, req.Scopes)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "validation", err.Error())
+			writeError(w, http.StatusBadRequest, "validation", clientErrorMessage(err, "validation failed"))
 			return
 		}
-		_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "configuration", Operation: "role.update", Status: "success", Protocol: "http",
+		h.audit(r, AuditEvent{EventType: "configuration", Operation: "role.update", Status: "success", Protocol: "http",
 			ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID, Metadata: json.RawMessage(`{"role":` + mustJSON(role.Name) + `}`)})
 		writeJSON(w, http.StatusOK, role)
 	case http.MethodDelete:
 		if err := h.App.DeleteRole(r.Context(), name); err != nil {
-			writeError(w, http.StatusBadRequest, "validation", err.Error())
+			writeError(w, http.StatusBadRequest, "validation", clientErrorMessage(err, "validation failed"))
 			return
 		}
-		_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "configuration", Operation: "role.delete", Status: "success", Protocol: "http",
+		h.audit(r, AuditEvent{EventType: "configuration", Operation: "role.delete", Status: "success", Protocol: "http",
 			ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID, Metadata: json.RawMessage(`{"role":` + mustJSON(name) + `}`)})
 		writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 	default:
@@ -994,7 +1075,7 @@ func (h *HTTPServer) handleScopes(w http.ResponseWriter, r *http.Request, actor 
 	case http.MethodGet:
 		scopes, err := h.App.ListScopes(r.Context())
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "store", err.Error())
+			h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": scopes, "scopes": scopes})
@@ -1012,10 +1093,10 @@ func (h *HTTPServer) handleScopes(w http.ResponseWriter, r *http.Request, actor 
 		}
 		sc, err := h.App.CreateScope(r.Context(), req.Name, req.Description)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "validation", err.Error())
+			writeError(w, http.StatusBadRequest, "validation", clientErrorMessage(err, "validation failed"))
 			return
 		}
-		_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "configuration", Operation: "scope.create", Status: "success", Protocol: "http",
+		h.audit(r, AuditEvent{EventType: "configuration", Operation: "scope.create", Status: "success", Protocol: "http",
 			ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID, Metadata: json.RawMessage(`{"scope":` + mustJSON(sc.Name) + `}`)})
 		writeJSON(w, http.StatusCreated, sc)
 	default:
@@ -1028,7 +1109,7 @@ func (h *HTTPServer) handleSettings(w http.ResponseWriter, r *http.Request, acto
 	case http.MethodGet:
 		st, err := h.App.GetSettings(r.Context())
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "store", err.Error())
+			h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
 			return
 		}
 		writeJSON(w, http.StatusOK, st)
@@ -1048,7 +1129,7 @@ func (h *HTTPServer) handleSettings(w http.ResponseWriter, r *http.Request, acto
 		}
 		st, err := h.App.GetSettings(r.Context())
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "store", err.Error())
+			h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
 			return
 		}
 		if req.DefaultRetentionDays != nil {
@@ -1065,10 +1146,10 @@ func (h *HTTPServer) handleSettings(w http.ResponseWriter, r *http.Request, acto
 		}
 		updated, err := h.App.UpdateSettings(r.Context(), st, actor.Subject)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "validation", err.Error())
+			writeError(w, http.StatusBadRequest, "validation", clientErrorMessage(err, "validation failed"))
 			return
 		}
-		_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "configuration", Operation: "settings.update", Status: "success", Protocol: "http",
+		h.audit(r, AuditEvent{EventType: "configuration", Operation: "settings.update", Status: "success", Protocol: "http",
 			ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID})
 		writeJSON(w, http.StatusOK, updated)
 	default:
@@ -1077,8 +1158,16 @@ func (h *HTTPServer) handleSettings(w http.ResponseWriter, r *http.Request, acto
 }
 
 func (h *HTTPServer) handlePlatformStatus(w http.ResponseWriter, r *http.Request, actor Actor, _ string, _ bool) {
-	st, _ := h.App.GetSettings(r.Context())
-	applied, pending, _ := MigrationStatus(r.Context(), h.App.S.Pool)
+	st, err := h.App.GetSettings(r.Context())
+	if err != nil {
+		h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
+		return
+	}
+	applied, pending, err := MigrationStatus(r.Context(), h.App.S.Pool)
+	if err != nil {
+		h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
+		return
+	}
 	dbOK := h.App.S.Ping(r.Context()) == nil
 	schemaVersion := 0
 	if len(applied) > 0 {
@@ -1168,15 +1257,15 @@ func (h *HTTPServer) handleOverview(w http.ResponseWriter, r *http.Request, acto
 	}
 	f, _, err := h.filterForActor(r, actor)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "store", err.Error())
+		h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
 		return
 	}
 	ov, err := h.App.Overview(r.Context(), f, f.AccessibleIDs)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "store", err.Error())
+		h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
 		return
 	}
-	_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "administrative", Operation: "activity.overview.read", Status: "success", Protocol: "http",
+	h.audit(r, AuditEvent{EventType: "administrative", Operation: "activity.overview.read", Status: "success", Protocol: "http",
 		ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID})
 	writeJSON(w, http.StatusOK, ov)
 }
@@ -1187,15 +1276,15 @@ func (h *HTTPServer) handleActivityRequests(w http.ResponseWriter, r *http.Reque
 	}
 	f, _, err := h.filterForActor(r, actor)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "store", err.Error())
+		h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
 		return
 	}
 	page, err := h.App.ListRequests(r.Context(), f)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "request", err.Error())
+		writeError(w, http.StatusBadRequest, "request", clientErrorMessage(err, "invalid request"))
 		return
 	}
-	_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "administrative", Operation: "activity.requests.read", Status: "success", Protocol: "http",
+	h.audit(r, AuditEvent{EventType: "administrative", Operation: "activity.requests.read", Status: "success", Protocol: "http",
 		ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID})
 	writeJSON(w, http.StatusOK, page)
 }
@@ -1221,16 +1310,16 @@ func (h *HTTPServer) handleActivityExecutions(w http.ResponseWriter, r *http.Req
 	}
 	f, _, err := h.filterForActor(r, actor)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "store", err.Error())
+		h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
 		return
 	}
 	page, err := h.App.ListExecutions(r.Context(), f)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "request", err.Error())
+		writeError(w, http.StatusBadRequest, "request", clientErrorMessage(err, "invalid request"))
 		return
 	}
 	h.filterExecutionsForActor(&page, actor)
-	_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "administrative", Operation: "activity.executions.read", Status: "success", Protocol: "http",
+	h.audit(r, AuditEvent{EventType: "administrative", Operation: "activity.executions.read", Status: "success", Protocol: "http",
 		ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID})
 	writeJSON(w, http.StatusOK, page)
 }
@@ -1263,7 +1352,7 @@ func (h *HTTPServer) handleActivityRequestDetail(w http.ResponseWriter, r *http.
 	}
 	page := Page[ExecutionRecord]{Items: execs}
 	h.filterExecutionsForActor(&page, actor)
-	_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "administrative", Operation: "activity.request.read", Status: "success", Protocol: "http",
+	h.audit(r, AuditEvent{EventType: "administrative", Operation: "activity.request.read", Status: "success", Protocol: "http",
 		ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID, RequestID: &id})
 	writeJSON(w, http.StatusOK, map[string]any{"request": req, "executions": page.Items})
 }
@@ -1296,7 +1385,7 @@ func (h *HTTPServer) handleActivityExecutionDetail(w http.ResponseWriter, r *htt
 	if exec.QueryText != nil {
 		op = "activity.query_text.read"
 	}
-	_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "administrative", Operation: op, Status: "success", Protocol: "http",
+	h.audit(r, AuditEvent{EventType: "administrative", Operation: op, Status: "success", Protocol: "http",
 		ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID, RequestID: &exec.RequestID, ExecutionID: &exec.ExecutionID, ConnectionID: exec.ConnectionID})
 	writeJSON(w, http.StatusOK, exec)
 }
@@ -1307,15 +1396,15 @@ func (h *HTTPServer) handleActivityAudit(w http.ResponseWriter, r *http.Request,
 	}
 	f, _, err := h.filterForActor(r, actor)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "store", err.Error())
+		h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
 		return
 	}
 	page, err := h.App.ListAudit(r.Context(), f)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "request", err.Error())
+		writeError(w, http.StatusBadRequest, "request", clientErrorMessage(err, "invalid request"))
 		return
 	}
-	_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "administrative", Operation: "activity.audit.read", Status: "success", Protocol: "http",
+	h.audit(r, AuditEvent{EventType: "administrative", Operation: "activity.audit.read", Status: "success", Protocol: "http",
 		ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID})
 	writeJSON(w, http.StatusOK, page)
 }
@@ -1328,17 +1417,26 @@ func (h *HTTPServer) handleRetention(w http.ResponseWriter, r *http.Request, act
 		}
 		st, err := h.App.GetSettings(r.Context())
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "store", err.Error())
+			h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
 			return
 		}
-		overrides, _ := h.App.S.ConnectionRetention(r.Context())
+		overrides, err := h.App.S.ConnectionRetention(r.Context())
+		if err != nil {
+			h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
+			return
+		}
 		type connRetention struct {
 			ConnectionID  string `json:"connection_id"`
 			Name          string `json:"name"`
 			RetentionDays *int   `json:"retention_days"`
 		}
 		var conns []connRetention
-		if snap, err := h.App.Connections.Load(); err == nil && snap.Config != nil {
+		snap, err := h.App.Connections.Load()
+		if err != nil {
+			h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
+			return
+		}
+		if snap.Config != nil {
 			for _, p := range snap.Config.Profiles {
 				var days *int
 				if d, ok := overrides[p.ID]; ok {
@@ -1360,14 +1458,18 @@ func (h *HTTPServer) handleRetention(w http.ResponseWriter, r *http.Request, act
 			writeError(w, http.StatusBadRequest, "request", "invalid request")
 			return
 		}
-		st, _ := h.App.GetSettings(r.Context())
+		st, err := h.App.GetSettings(r.Context())
+		if err != nil {
+			h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
+			return
+		}
 		st.DefaultRetentionDays = req.DefaultRetentionDays
 		updated, err := h.App.UpdateSettings(r.Context(), st, actor.Subject)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "validation", err.Error())
+			writeError(w, http.StatusBadRequest, "validation", clientErrorMessage(err, "validation failed"))
 			return
 		}
-		_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "configuration", Operation: "retention.update", Status: "success", Protocol: "http",
+		h.audit(r, AuditEvent{EventType: "configuration", Operation: "retention.update", Status: "success", Protocol: "http",
 			ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID})
 		writeJSON(w, http.StatusOK, map[string]any{"default_retention_days": updated.DefaultRetentionDays, "overrides": map[string]int{}})
 	default:
@@ -1384,7 +1486,11 @@ func (h *HTTPServer) handleConnectionScoped(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusNotFound, "not_found", "not found")
 		return
 	}
-	connID, _ := url.PathUnescape(parts[0])
+	connID, err := url.PathUnescape(parts[0])
+	if err != nil || connID == "" {
+		writeError(w, http.StatusBadRequest, "request", "invalid connection id")
+		return
+	}
 	action := parts[1]
 	switch action {
 	case "retention":
@@ -1400,7 +1506,11 @@ func (h *HTTPServer) handleConnectionRetention(w http.ResponseWriter, r *http.Re
 	switch r.Method {
 	case http.MethodPut:
 		if actor.IsAdmin() == false && actor.HasScope(CapRetentionManage) == false {
-			level, _ := h.App.ResolveConnectionAccess(r.Context(), actor, connID)
+			level, err := h.App.ResolveConnectionAccess(r.Context(), actor, connID)
+			if err != nil {
+				h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
+				return
+			}
 			if level != AccessFull {
 				if !h.requireScope(w, r, actor, CapRetentionManage) {
 					return
@@ -1415,10 +1525,10 @@ func (h *HTTPServer) handleConnectionRetention(w http.ResponseWriter, r *http.Re
 			return
 		}
 		if err := h.App.S.SetConnectionRetention(r.Context(), connID, req.RetentionDays, actor.Subject); err != nil {
-			writeError(w, http.StatusBadRequest, "validation", err.Error())
+			writeError(w, http.StatusBadRequest, "validation", clientErrorMessage(err, "validation failed"))
 			return
 		}
-		_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "configuration", Operation: "retention.connection.update", Status: "success", Protocol: "http",
+		h.audit(r, AuditEvent{EventType: "configuration", Operation: "retention.connection.update", Status: "success", Protocol: "http",
 			ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID, ConnectionID: connID})
 		writeJSON(w, http.StatusOK, map[string]any{"connection_id": connID, "retention_days": req.RetentionDays})
 	default:
@@ -1434,7 +1544,7 @@ func (h *HTTPServer) handleConnectionAccess(w http.ResponseWriter, r *http.Reque
 		}
 		grants, err := h.App.ConnectionGrants(r.Context(), connID)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "store", err.Error())
+			h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"connection_id": connID, "items": grants, "grants": grants})
@@ -1458,16 +1568,18 @@ func (h *HTTPServer) handleConnectionAccess(w http.ResponseWriter, r *http.Reque
 			grants[i].ConnectionID = connID
 		}
 		if err := h.App.SetConnectionGrants(r.Context(), connID, grants, actor.Subject); err != nil {
-			writeError(w, http.StatusBadRequest, "validation", err.Error())
+			writeError(w, http.StatusBadRequest, "validation", clientErrorMessage(err, "validation failed"))
 			return
 		}
-		_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "authorization", Operation: "connection.acl.update", Status: "success", Protocol: "http",
+		h.audit(r, AuditEvent{EventType: "authorization", Operation: "connection.acl.update", Status: "success", Protocol: "http",
 			ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID, ConnectionID: connID})
-		out, _ := h.App.ConnectionGrants(r.Context(), connID)
+		out, err := h.App.ConnectionGrants(r.Context(), connID)
+		if err != nil {
+			h.writeInternalError(w, r, http.StatusInternalServerError, "store", "internal store error", err)
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"connection_id": connID, "items": out, "grants": out})
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "method", "method not allowed")
 	}
 }
-
-var _ = sort.Strings

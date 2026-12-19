@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/databahn/querion/internal/config"
@@ -510,7 +509,44 @@ func (s *Store) EnabledConnection(ctx context.Context, id string) bool {
 	return err == nil && enabled
 }
 
-var _ store.ConfigStore = (*ConnectionsStore)(nil)
+// EnabledConnections resolves enabled flags for a batch of connection IDs or
+// names in one query. Unknown references map to false.
+func (s *Store) EnabledConnections(ctx context.Context, refs []string) (map[string]bool, error) {
+	out := make(map[string]bool, len(refs))
+	if len(refs) == 0 {
+		return out, nil
+	}
+	unique := make([]string, 0, len(refs))
+	seen := make(map[string]bool, len(refs))
+	for _, ref := range refs {
+		if ref == "" || seen[ref] {
+			continue
+		}
+		seen[ref] = true
+		unique = append(unique, ref)
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT id, name, enabled FROM connection_profiles
+		WHERE id = ANY($1) OR name = ANY($1)`, unique)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, name string
+		var enabled bool
+		if err := rows.Scan(&id, &name, &enabled); err != nil {
+			return nil, err
+		}
+		out[id] = enabled
+		out[name] = enabled
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
 
-// Ensure strings import used for legacy conflict messages.
-var _ = strings.TrimSpace
+var _ store.ConfigStore = (*ConnectionsStore)(nil)

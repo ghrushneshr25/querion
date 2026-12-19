@@ -227,6 +227,7 @@ func New(opts Options) (*Daemon, error) {
 	if opts.UI {
 		if opts.Platform != nil {
 			uiSrv := platform.NewHTTPServer(opts.Platform, control.New(d.url, tk.Admin))
+			uiSrv.Logger = opts.Logger
 			uiSrv.SetAddress(d.host, fmt.Sprint(port))
 			d.platformUI = uiSrv
 		} else {

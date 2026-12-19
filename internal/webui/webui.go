@@ -365,7 +365,7 @@ func (s *Server) handleAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req addRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
@@ -404,13 +404,13 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req updateRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
 	current, err := s.store.Load()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, "store unavailable")
 		return
 	}
 	existing, ok := findProfile(current.Config, req.ProfileID, req.Profile.Name)
@@ -428,7 +428,7 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	fp, err := store.Fingerprint(existing)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, "store unavailable")
 		return
 	}
 	baseName := existing.Name
@@ -466,13 +466,13 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req deleteRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
 	current, err := s.store.Load()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, "store unavailable")
 		return
 	}
 	existing, ok := findProfile(current.Config, req.ProfileID, "")
@@ -482,7 +482,7 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	fp, err := store.Fingerprint(existing)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, "store unavailable")
 		return
 	}
 	snap, err := s.store.Save(store.Update{
@@ -522,7 +522,7 @@ func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req testRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
@@ -532,7 +532,7 @@ func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
 	} else {
 		snap, err := s.store.Load()
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
+			writeError(w, http.StatusInternalServerError, "store unavailable")
 			return
 		}
 		existing, ok := findProfile(snap.Config, req.ProfileID, "")
@@ -586,7 +586,7 @@ func (s *Server) handleApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req applyRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
@@ -660,6 +660,11 @@ func randomToken() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b[:]), nil
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, out any) error {
+	defer r.Body.Close()
+	return json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(out)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

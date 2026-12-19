@@ -126,6 +126,7 @@ func (a *App) AuthenticateMCPCredential(ctx context.Context, clientID, secret st
 	if err != nil {
 		return Actor{}, err
 	}
+	// Usage timestamps are best-effort and must not fail authentication.
 	_, _ = a.S.Pool.Exec(ctx, `UPDATE mcp_credentials SET last_used_at=now() WHERE id=$1`, credID)
 	return Actor{
 		Type: ActorUser, Subject: u.ID.String(), Username: u.Username, Email: u.Email, DisplayName: u.DisplayName,
@@ -140,7 +141,7 @@ func (h *HTTPServer) handleMCPCredentials(w http.ResponseWriter, r *http.Request
 	case http.MethodGet:
 		creds, err := h.App.ListMCPCredentials(r.Context(), actor)
 		if err != nil {
-			writeError(w, http.StatusForbidden, "forbidden", err.Error())
+			writeError(w, http.StatusForbidden, "forbidden", clientErrorMessage(err, "forbidden"))
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": creds, "credentials": creds})
@@ -160,10 +161,10 @@ func (h *HTTPServer) handleMCPCredentials(w http.ResponseWriter, r *http.Request
 		}
 		cred, err := h.App.CreateMCPCredential(r.Context(), actor, req.Label, req.ExpiresAt)
 		if err != nil {
-			writeError(w, http.StatusForbidden, "forbidden", err.Error())
+			writeError(w, http.StatusForbidden, "forbidden", clientErrorMessage(err, "forbidden"))
 			return
 		}
-		_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "auth", Operation: "mcp_credential.create", Status: "success", Protocol: "http",
+		h.audit(r, AuditEvent{EventType: "auth", Operation: "mcp_credential.create", Status: "success", Protocol: "http",
 			ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID,
 			Metadata: []byte(`{"credential_id":"` + cred.ID.String() + `","client_id":"` + cred.ClientID + `"}`)})
 		writeJSON(w, http.StatusCreated, cred)
@@ -184,10 +185,10 @@ func (h *HTTPServer) handleMCPCredentialByID(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if err := h.App.RevokeMCPCredential(r.Context(), actor, id); err != nil {
-		writeError(w, http.StatusNotFound, "not_found", err.Error())
+		writeError(w, http.StatusNotFound, "not_found", clientErrorMessage(err, "credential not found"))
 		return
 	}
-	_ = h.App.AppendAudit(r.Context(), AuditEvent{EventType: "auth", Operation: "mcp_credential.revoke", Status: "success", Protocol: "http",
+	h.audit(r, AuditEvent{EventType: "auth", Operation: "mcp_credential.revoke", Status: "success", Protocol: "http",
 		ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID})
 	writeJSON(w, http.StatusOK, map[string]any{"revoked": true})
 }

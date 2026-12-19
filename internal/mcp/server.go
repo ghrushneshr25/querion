@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/databahn/querion/internal/apperrors"
+	"github.com/databahn/querion/internal/config"
 	"github.com/databahn/querion/internal/control"
 	"github.com/databahn/querion/internal/db"
 	"github.com/databahn/querion/internal/platform"
@@ -64,11 +65,32 @@ func NewServer(manager *db.Manager) *sdkmcp.Server {
 		for _, id := range accessible {
 			allowed[id] = true
 		}
-		out := &ListProfilesOutput{Generation: manager.Generation(), StoreState: state}
+		var visible []config.Profile
 		for _, p := range manager.Profiles() {
 			if hasActor && accessible != nil && !allowed[p.ID] {
 				continue
 			}
+			visible = append(visible, p)
+		}
+		levels := map[string]platform.AccessLevel{}
+		enabled := map[string]bool{}
+		if hasActor && len(visible) > 0 {
+			ids := make([]string, 0, len(visible))
+			for _, p := range visible {
+				ids = append(ids, p.ID)
+			}
+			var err error
+			levels, err = app.ResolveConnectionAccessBatch(ctx, actor, ids)
+			if err != nil {
+				return nil, err
+			}
+			enabled, err = app.S.EnabledConnections(ctx, ids)
+			if err != nil {
+				return nil, err
+			}
+		}
+		out := &ListProfilesOutput{Generation: manager.Generation(), StoreState: state}
+		for _, p := range visible {
 			info := control.ProfileInfo{
 				ID:          p.ID,
 				Name:        p.Name,
@@ -80,10 +102,8 @@ func NewServer(manager *db.Manager) *sdkmcp.Server {
 				Enabled:     true,
 			}
 			if hasActor {
-				if level, err := app.ResolveConnectionAccess(ctx, actor, p.ID); err == nil {
-					info.AccessLevel = string(level)
-				}
-				info.Enabled = app.S.EnabledConnection(ctx, p.ID)
+				info.AccessLevel = string(levels[p.ID])
+				info.Enabled = enabled[p.ID]
 			}
 			out.Profiles = append(out.Profiles, info)
 		}
