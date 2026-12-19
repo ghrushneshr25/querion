@@ -9,9 +9,14 @@ export default function NotFoundPage() {
         <p className="eyebrow">404</p>
         <h3>Page not found</h3>
         <p>The dashboard route does not exist.</p>
-        <Link className="button primary" to="/">
-          Back to connections
-        </Link>
+        <div className="row-actions">
+          <Link className="button primary" to="/">
+            Back to overview
+          </Link>
+          <Link className="button" to="/connections">
+            Connections
+          </Link>
+        </div>
       </div>
     </section>
   );

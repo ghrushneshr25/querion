@@ -96,6 +96,37 @@ func TestProcessOutput(t *testing.T) {
 	}
 }
 
+func TestWaitForListenReadsOutputSafelyWhileWriterRuns(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	var stdout, stderr syncBuffer
+	stop := make(chan struct{})
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_, _ = stdout.Write([]byte("starting session-manager-plugin\n"))
+				_, _ = stderr.Write([]byte("retrying forward\n"))
+			}
+		}
+	}()
+	err = waitForListen(context.Background(), port, 250*time.Millisecond, &stdout, &stderr, &processWait{done: make(chan struct{})})
+	close(stop)
+	<-writerDone
+	if err == nil || !strings.Contains(err.Error(), "timeout waiting") {
+		t.Fatalf("err = %v, want timeout", err)
+	}
+}
+
 func TestAWSCLIStartRefusesBoundPort(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

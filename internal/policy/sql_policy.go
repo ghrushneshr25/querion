@@ -31,8 +31,11 @@ func ClassifySQL(sql string) (Class, error) {
 	}
 	switch keyword {
 	case "select":
-		if hasForUpdateOrShare(strings.ToUpper(trimmed)) {
+		if hasForUpdateOrShare(trimmed) {
 			return ClassWrite, nil
+		}
+		if hasSelectInto(trimmed) {
+			return ClassDDL, nil
 		}
 		return ClassRead, nil
 	case "explain":
@@ -51,17 +54,29 @@ func ClassifySQL(sql string) (Class, error) {
 }
 
 func classifyWithStatement(sql string) (Class, error) {
-	upper := strings.ToUpper(sql)
-	for _, kw := range []string{"INSERT ", "UPDATE ", "DELETE ", "MERGE "} {
-		if containsKeyword(upper, kw) {
+	tokens := scanSQLTokens(sql)
+	for _, tok := range tokens {
+		if tok.punct {
+			continue
+		}
+		switch tok.value {
+		case "INSERT", "UPDATE", "DELETE", "MERGE":
 			return ClassWrite, nil
 		}
 	}
-	if containsKeyword(upper, "SELECT ") || containsKeyword(upper, "EXPLAIN ") {
-		if hasForUpdateOrShare(upper) {
-			return ClassWrite, nil
+	for _, tok := range tokens {
+		if tok.punct || tok.depth != 0 {
+			continue
 		}
-		return ClassRead, nil
+		if tok.value == "SELECT" || tok.value == "EXPLAIN" {
+			if hasForUpdateOrShare(sql) {
+				return ClassWrite, nil
+			}
+			if hasSelectInto(sql) {
+				return ClassDDL, nil
+			}
+			return ClassRead, nil
+		}
 	}
 	return ClassUnknown, fmt.Errorf("could not classify WITH statement")
 }
@@ -254,9 +269,26 @@ func isExplainOptionValue(tok string) bool {
 	return false
 }
 
-func hasForUpdateOrShare(upper string) bool {
-	return containsKeyword(upper, "FOR UPDATE") || containsKeyword(upper, "FOR SHARE") ||
-		containsKeyword(upper, "FOR NO KEY UPDATE") || containsKeyword(upper, "FOR KEY SHARE")
+func hasForUpdateOrShare(sql string) bool {
+	var b strings.Builder
+	for _, field := range strings.Fields(strings.ToUpper(stripSQLComments(sql))) {
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(field)
+	}
+	normalized := b.String()
+	return containsKeyword(normalized, "FOR UPDATE") || containsKeyword(normalized, "FOR SHARE") ||
+		containsKeyword(normalized, "FOR NO KEY UPDATE") || containsKeyword(normalized, "FOR KEY SHARE")
+}
+
+func hasSelectInto(sql string) bool {
+	for _, tok := range scanSQLTokens(sql) {
+		if !tok.punct && tok.depth == 0 && tok.value == "INTO" {
+			return true
+		}
+	}
+	return false
 }
 
 func containsKeyword(upperSQL, kw string) bool {
@@ -281,23 +313,249 @@ func isIdentChar(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-func hasMultiStatement(sql string) bool {
-	inSingle := false
-	for i := 0; i < len(sql); i++ {
+type sqlToken struct {
+	value string
+	depth int
+	punct bool
+}
+
+// scanSQLTokens tokenizes SQL while skipping comments, string literals,
+// quoted identifiers, and dollar-quoted bodies. It is intentionally small: it
+// only needs to separate keywords/parentheses reliably for policy checks.
+func scanSQLTokens(sql string) []sqlToken {
+	var out []sqlToken
+	depth := 0
+	for i := 0; i < len(sql); {
 		c := sql[i]
-		if c == '\'' {
-			if inSingle && i+1 < len(sql) && sql[i+1] == '\'' {
+		switch {
+		case isSpaceByte(c):
+			i++
+		case c == '-' && i+1 < len(sql) && sql[i+1] == '-':
+			i += 2
+			for i < len(sql) && sql[i] != '\n' {
 				i++
-				continue
 			}
-			inSingle = !inSingle
+		case c == '/' && i+1 < len(sql) && sql[i+1] == '*':
+			i = skipBlockComment(sql, i)
+		case c == '\'':
+			_, i = skipSingleQuoted(sql, i)
+		case c == '"':
+			_, i = skipDoubleQuoted(sql, i)
+		case c == '$':
+			if end, ok := skipDollarQuoted(sql, i); ok {
+				i = end
+			} else {
+				j := i + 1
+				for j < len(sql) && sql[j] >= '0' && sql[j] <= '9' {
+					j++
+				}
+				i = j
+			}
+		case c == '(':
+			out = append(out, sqlToken{value: "(", depth: depth, punct: true})
+			depth++
+			i++
+		case c == ')':
+			if depth > 0 {
+				depth--
+			}
+			out = append(out, sqlToken{value: ")", depth: depth, punct: true})
+			i++
+		case c == ';' || c == ',' || c == '.':
+			out = append(out, sqlToken{value: string(c), depth: depth, punct: true})
+			i++
+		case isWordStart(c):
+			j := i + 1
+			for j < len(sql) && isWordChar(sql[j]) {
+				j++
+			}
+			out = append(out, sqlToken{value: strings.ToUpper(sql[i:j]), depth: depth})
+			i = j
+		default:
+			i++
+		}
+	}
+	return out
+}
+
+func isSpaceByte(c byte) bool {
+	switch c {
+	case ' ', '\t', '\n', '\r', '\f', '\v':
+		return true
+	}
+	return false
+}
+
+func isWordStart(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+}
+
+func isWordChar(c byte) bool {
+	return isWordStart(c) || (c >= '0' && c <= '9') || c == '$'
+}
+
+func skipBlockComment(sql string, start int) int {
+	depth := 1
+	i := start + 2
+	for i < len(sql) && depth > 0 {
+		if i+1 < len(sql) && sql[i] == '/' && sql[i+1] == '*' {
+			depth++
+			i += 2
 			continue
 		}
-		if c == ';' && !inSingle {
-			rest := strings.TrimSpace(sql[i+1:])
-			if rest != "" {
+		if i+1 < len(sql) && sql[i] == '*' && sql[i+1] == '/' {
+			depth--
+			i += 2
+			continue
+		}
+		i++
+	}
+	return i
+}
+
+func skipSingleQuoted(sql string, start int) (inner string, end int) {
+	escapes := start > 0 && (sql[start-1] == 'e' || sql[start-1] == 'E') &&
+		(start == 1 || !isWordChar(sql[start-2]))
+	i := start + 1
+	contentStart := i
+	for i < len(sql) {
+		if escapes && sql[i] == '\\' && i+1 < len(sql) {
+			i += 2
+			continue
+		}
+		if sql[i] == '\'' {
+			if i+1 < len(sql) && sql[i+1] == '\'' {
+				i += 2
+				continue
+			}
+			return sql[contentStart:i], i + 1
+		}
+		i++
+	}
+	return sql[contentStart:], len(sql)
+}
+
+func skipDoubleQuoted(sql string, start int) (string, int) {
+	i := start + 1
+	contentStart := i
+	for i < len(sql) {
+		if sql[i] == '"' {
+			if i+1 < len(sql) && sql[i+1] == '"' {
+				i += 2
+				continue
+			}
+			return sql[contentStart:i], i + 1
+		}
+		i++
+	}
+	return sql[contentStart:], len(sql)
+}
+
+func skipDollarQuoted(sql string, start int) (int, bool) {
+	i := start + 1
+	for i < len(sql) && (isWordStart(sql[i]) || (sql[i] >= '0' && sql[i] <= '9')) {
+		i++
+	}
+	if i >= len(sql) || sql[i] != '$' {
+		return 0, false
+	}
+	tag := sql[start : i+1]
+	end := strings.Index(sql[i+1:], tag)
+	if end < 0 {
+		return len(sql), true
+	}
+	return i + 1 + end + len(tag), true
+}
+
+// stripSQLComments removes -- and /* */ comments without touching string
+// literals, quoted identifiers, or dollar-quoted bodies.
+func stripSQLComments(sql string) string {
+	var b strings.Builder
+	b.Grow(len(sql))
+	for i := 0; i < len(sql); {
+		c := sql[i]
+		switch {
+		case c == '-' && i+1 < len(sql) && sql[i+1] == '-':
+			i += 2
+			for i < len(sql) && sql[i] != '\n' {
+				i++
+			}
+			b.WriteByte(' ')
+		case c == '/' && i+1 < len(sql) && sql[i+1] == '*':
+			i = skipBlockComment(sql, i)
+			b.WriteByte(' ')
+		case c == '\'':
+			_, end := skipSingleQuoted(sql, i)
+			b.WriteString(sql[i:end])
+			i = end
+		case c == '"':
+			_, end := skipDoubleQuoted(sql, i)
+			b.WriteString(sql[i:end])
+			i = end
+		case c == '$':
+			if end, ok := skipDollarQuoted(sql, i); ok {
+				b.WriteString(sql[i:end])
+				i = end
+			} else {
+				b.WriteByte(c)
+				i++
+			}
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String()
+}
+
+func hasMultiStatement(sql string) bool {
+	for i := 0; i < len(sql); {
+		c := sql[i]
+		switch {
+		case c == '-' && i+1 < len(sql) && sql[i+1] == '-':
+			i += 2
+			for i < len(sql) && sql[i] != '\n' {
+				i++
+			}
+		case c == '/' && i+1 < len(sql) && sql[i+1] == '*':
+			i = skipBlockComment(sql, i)
+		case c == '\'':
+			_, i = skipSingleQuoted(sql, i)
+		case c == '"':
+			_, i = skipDoubleQuoted(sql, i)
+		case c == '$':
+			if end, ok := skipDollarQuoted(sql, i); ok {
+				i = end
+			} else {
+				i++
+			}
+		case c == ';':
+			if hasSQLContent(sql[i+1:]) {
 				return true
 			}
+			i++
+		default:
+			i++
+		}
+	}
+	return false
+}
+
+func hasSQLContent(sql string) bool {
+	for i := 0; i < len(sql); {
+		c := sql[i]
+		switch {
+		case isSpaceByte(c):
+			i++
+		case c == '-' && i+1 < len(sql) && sql[i+1] == '-':
+			i += 2
+			for i < len(sql) && sql[i] != '\n' {
+				i++
+			}
+		case c == '/' && i+1 < len(sql) && sql[i+1] == '*':
+			i = skipBlockComment(sql, i)
+		default:
+			return true
 		}
 	}
 	return false

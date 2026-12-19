@@ -413,7 +413,7 @@ func (m *Model) recoveryView(height int) string {
 	text := styleError.Bold(true).Render("Store "+state) + "\n\n" +
 		styleMuted.Render("Writes are disabled. The daemon never falls back to plaintext.") + "\n" +
 		styleMuted.Render("Recovery:") + "\n" +
-		styleMuted.Render("  1. Unlock the OS keychain or restore the missing key.") + "\n" +
+		styleMuted.Render("  1. Restore the missing local key file or decrypt the store.") + "\n" +
 		styleMuted.Render("  2. Restore ~/.querion/connections.db from a backup.") + "\n\n" +
 		styleMuted.Render("Press q to quit.")
 	body := center(innerW, innerH, text)
@@ -532,7 +532,7 @@ func (m *Model) encryptionView() string {
 	var b strings.Builder
 	b.WriteString(styleTitle.Render("Encryption") + "\n\n")
 	b.WriteString(styleMuted.Render("Store: ") + state + "\n")
-	b.WriteString(styleMuted.Render("The key lives in the OS keychain. Disabling writes plaintext JSON at 0600.") + "\n\n")
+	b.WriteString(styleMuted.Render("The key lives in a local 0600 key file. Disabling writes plaintext SQLite at 0600.") + "\n\n")
 	b.WriteString(styleText.Render("e  enable encryption") + "\n")
 	b.WriteString(styleText.Render("d  disable encryption") + "\n")
 	b.WriteString(styleText.Render("t  rotate daemon tokens") + "\n")

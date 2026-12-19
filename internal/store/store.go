@@ -75,6 +75,19 @@ type Update struct {
 	Force            bool
 }
 
+// ConfigStore is the connection-store surface used by the daemon, web UI, and
+// TUI. The legacy SQLite *Store and the PostgreSQL platform store both
+// implement it.
+type ConfigStore interface {
+	Load() (*Snapshot, error)
+	Save(Update) (*Snapshot, error)
+	Import(path string, merge, replace bool) (*Snapshot, error)
+	EnableEncryption() (*Snapshot, error)
+	DisableEncryption() (*Snapshot, error)
+	Rekey() (*Snapshot, error)
+	Path() string
+}
+
 // Store is the SQLite-backed connections store.
 type Store struct {
 	path string

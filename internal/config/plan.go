@@ -22,7 +22,7 @@ func (p Profile) AuthSpec() registry.AuthSpec {
 		opts := map[string]any{
 			"secret_id":      p.Credentials.SecretID,
 			"profile":        p.Credentials.Profile,
-			"region":         p.Credentials.Region,
+			"region":         p.SecretsManagerRegion(),
 			"username_field": p.Credentials.UsernameField,
 			"password_field": p.Credentials.PasswordField,
 			"version_stage":  p.Credentials.VersionStage,

@@ -9,7 +9,9 @@ import {
   type ReactNode,
 } from "react";
 import * as api from "./api";
+import { useAuth } from "./auth/AuthContext";
 import type {
+  AccessLevel,
   Profile,
   ProfileEntry,
   ReloadApply,
@@ -31,7 +33,11 @@ interface AppContextValue {
   pending: boolean;
   toast: Toast | null;
   refresh: () => Promise<void>;
-  save: (profile: Profile, profileId?: string) => Promise<SavedResponse>;
+  save: (
+    profile: Profile,
+    profileId?: string,
+    expectedRevision?: string,
+  ) => Promise<SavedResponse>;
   remove: (profileId: string) => Promise<SavedResponse>;
   testDraft: (profile: Profile) => Promise<TestResult>;
   testSaved: (profileId: string) => Promise<TestResult>;
@@ -41,14 +47,18 @@ interface AppContextValue {
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
+const EMPTY_ENTRIES: ProfileEntry[] = [];
 
 export function AppProvider({ children }: { children: ReactNode }) {
+  const { session, setConnectionAccessMap } = useAuth();
   const [state, setState] = useState<StateResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [toast, setToast] = useState<Toast | null>(null);
   const timer = useRef<number | undefined>(undefined);
-  const mounted = useRef(true);
+  const sessionRef = useRef(session);
+  const requestSeq = useRef(0);
+  sessionRef.current = session;
 
   const notify = useCallback(
     (message: string, kind: Toast["kind"] = "info") => {
@@ -65,36 +75,62 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const refresh = useCallback(async () => {
+    const activeSession = session;
+    if (!activeSession) return;
+    const seq = ++requestSeq.current;
     try {
       const next = await api.getState();
-      if (!mounted.current) return;
+      if (sessionRef.current !== activeSession || seq !== requestSeq.current) return;
       setState(next);
       setError("");
     } catch (err) {
-      if (!mounted.current) return;
+      if (sessionRef.current !== activeSession || seq !== requestSeq.current) return;
       setError(err instanceof Error ? err.message : "Could not load state.");
     } finally {
-      if (mounted.current) setLoading(false);
+      if (sessionRef.current === activeSession && seq === requestSeq.current) {
+        setLoading(false);
+      }
     }
-  }, []);
+  }, [session]);
 
   useEffect(() => {
-    mounted.current = true;
+    if (!session) {
+      setState(null);
+      setError("");
+      setLoading(false);
+      return;
+    }
+    setLoading(true);
     void refresh();
     const poll = window.setInterval(() => void refresh(), 20000);
     return () => {
-      mounted.current = false;
       window.clearInterval(poll);
-      window.clearTimeout(timer.current);
     };
-  }, [refresh]);
+  }, [refresh, session]);
+
+  useEffect(
+    () => () => {
+      window.clearTimeout(timer.current);
+    },
+    [],
+  );
+
+  const profiles = state?.profiles;
+  useEffect(() => {
+    const map: Record<string, AccessLevel> = {};
+    for (const entry of profiles ?? []) {
+      const id = entry.profile.id;
+      if (id && entry.access_level) map[id] = entry.access_level;
+    }
+    setConnectionAccessMap(map);
+  }, [profiles, setConnectionAccessMap]);
 
   const save = useCallback(
-    async (profile: Profile, profileId?: string) => {
+    async (profile: Profile, profileId?: string, expectedRevision?: string) => {
       if (!state) throw new Error("State is not loaded.");
       const result = await api.saveProfile(
         profile,
-        state.store.revision,
+        expectedRevision ?? state.store.revision,
         profileId,
       );
       await refresh();
@@ -115,15 +151,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (!state) throw new Error("State is not loaded.");
       const result = await api.deleteProfile(profileId, state.store.revision);
       await refresh();
-      notify(result.applied ? "Connection removed and applied." : "Connection removed.", result.applied ? "ok" : "info");
+      notify(
+        result.applied ? "Connection removed and applied." : "Connection removed.",
+        result.applied ? "ok" : "info",
+      );
       return result;
     },
     [notify, refresh, state],
   );
 
   const testDraft = useCallback(async (profile: Profile) => {
-    const result = await api.testDraft(profile);
-    return result;
+    return api.testDraft(profile);
   }, []);
 
   const testSaved = useCallback(async (profileId: string) => {
@@ -149,10 +187,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       state.store.revision !== state.daemon.store_revision,
   );
 
+  const entries = state?.profiles ?? EMPTY_ENTRIES;
+
   const value = useMemo<AppContextValue>(
     () => ({
       state,
-      entries: state?.profiles ?? [],
+      entries,
       loading,
       error,
       pending,
@@ -169,6 +209,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [
       apply,
       dismissToast,
+      entries,
       error,
       loading,
       notify,

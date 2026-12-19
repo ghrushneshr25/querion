@@ -437,7 +437,7 @@ func TestMCPAndDaemonFailClosedOnCorruptOrLockedStore(t *testing.T) {
 		if !snap.Encrypted || snap.KeyID == "" {
 			t.Fatalf("store was not encrypted: %+v", snap)
 		}
-		lockedStore := store.New(path, failingKeyProvider{err: fmt.Errorf("%w: keychain unavailable", store.ErrLocked)})
+		lockedStore := store.New(path, failingKeyProvider{err: fmt.Errorf("%w: key provider unavailable", store.ErrLocked)})
 		tk := defaultTestTokens()
 		d, cl := startDaemonWith(t, home, lockedStore, tk, nil, nil)
 

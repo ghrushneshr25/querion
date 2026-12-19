@@ -268,3 +268,90 @@ func TestTestProfileDoesNotTouchManager(t *testing.T) {
 		t.Fatalf("generation changed: %d", m.Generation())
 	}
 }
+
+func TestAcquireResolvesSingleProfileOmission(t *testing.T) {
+	registerFake()
+	m := NewManagerFromConfig(fakeConfig("one"), nil, nil)
+	defer m.Close()
+	sess, release, err := m.Acquire(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if sess.ProfileName != "fake" {
+		t.Fatalf("profile name = %q, want fake", sess.ProfileName)
+	}
+}
+
+func TestAcquireHonorsContextWhileConnecting(t *testing.T) {
+	registerFake()
+	registerSlowEngine()
+	cfg := fakeConfig("one")
+	cfg.Profiles[0].Connection.Engine = "slowtest"
+	m := NewManagerFromConfig(cfg, nil, nil)
+	defer m.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, release, err := m.Acquire(ctx, "fake")
+		if release != nil {
+			release()
+		}
+		errCh <- err
+	}()
+	select {
+	case <-slowConnectStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("connect did not start")
+	}
+	cancel()
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("Acquire returned nil error after context cancellation")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Acquire did not return after context cancellation")
+	}
+	done := make(chan struct{})
+	go func() { _ = m.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close blocked after Acquire cancellation")
+	}
+}
+
+func TestUnknownProfileFilterHidesNames(t *testing.T) {
+	registerFake()
+	m := NewManagerFromConfig(fakeConfig("one"), nil, nil)
+	defer m.Close()
+	ctx := WithUnknownProfileFilter(context.Background(), func([]string) []string { return nil })
+	_, _, err := m.Acquire(ctx, "missing")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), "fake") {
+		t.Fatalf("filtered error leaked profile name: %v", err)
+	}
+}
+
+var slowConnectStarted = make(chan struct{}, 1)
+
+func registerSlowEngine() {
+	registerFake()
+	registry.RegisterEngine(&registry.EnginePlugin{
+		Name:        "slowtest",
+		DefaultPort: 5432,
+		Dialect:     fakeDialect{},
+		Connect: func(ctx context.Context, _ registry.ConnectParams) (registry.Database, error) {
+			select {
+			case slowConnectStarted <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	})
+}

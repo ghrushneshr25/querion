@@ -40,7 +40,7 @@ export default defineConfig(({ mode }) => {
       strictPort: true,
       proxy: {
         "/api": proxy,
-        "/login": proxy,
+        "/auth": proxy,
       },
     },
   };

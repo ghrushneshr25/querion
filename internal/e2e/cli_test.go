@@ -41,7 +41,7 @@ func mustCLI(t *testing.T, stdin string, args ...string) string {
 func startCLIDaemon(t *testing.T, home string) *server.Daemon {
 	t.Helper()
 	registerMocks()
-	st := store.New(filepath.Join(home, ".querion", "connections.db"), store.KeychainProvider{})
+	st := store.New(filepath.Join(home, ".querion", "connections.db"), store.FileKeyProvider{})
 	d, err := server.New(server.Options{
 		Version: "test-version",
 		Home:    home,
@@ -293,7 +293,7 @@ func TestCLIEndToEndWithMockedDaemon(t *testing.T) {
 	if fi, err := os.Stat(backups[0]); err != nil || fi.Mode().Perm() != 0600 {
 		t.Fatalf("backup stat: %v %v", fi, err)
 	}
-	backupSnap, err := store.New(backups[0], store.KeychainProvider{}).Load()
+	backupSnap, err := store.New(backups[0], store.FileKeyProvider{}).Load()
 	if err != nil {
 		t.Fatalf("load backup: %v", err)
 	}
@@ -301,7 +301,7 @@ func TestCLIEndToEndWithMockedDaemon(t *testing.T) {
 		t.Fatalf("backup profiles: %+v", backupSnap.Config.Profiles)
 	}
 
-	// Store encryption commands update the on-disk store, keychain mock, and
+	// Store encryption commands update the on-disk store, local key files, and
 	// daemon encryption status.
 	out = mustCLI(t, "", "--json", "store", "encrypt")
 	if !strings.Contains(out, `"encrypted": true`) {
@@ -314,7 +314,7 @@ func TestCLIEndToEndWithMockedDaemon(t *testing.T) {
 	if fi, err := os.Stat(filepath.Join(home, ".querion", "connections.db")); err != nil || fi.Mode().Perm() != 0600 {
 		t.Fatalf("store mode after encrypt: %v %v", fi, err)
 	}
-	beforeKey, err := store.New(filepath.Join(home, ".querion", "connections.db"), store.KeychainProvider{}).Load()
+	beforeKey, err := store.New(filepath.Join(home, ".querion", "connections.db"), store.FileKeyProvider{}).Load()
 	if err != nil || !beforeKey.Encrypted || beforeKey.KeyID == "" {
 		t.Fatalf("encrypted store load: %+v %v", beforeKey, err)
 	}
@@ -333,7 +333,7 @@ func TestCLIEndToEndWithMockedDaemon(t *testing.T) {
 	if stt = daemonStatus(t); stt.Generation != 9 || stt.Encryption != "aes-256-gcm" {
 		t.Fatalf("status after rekey: %+v", stt)
 	}
-	afterKey, err := store.New(filepath.Join(home, ".querion", "connections.db"), store.KeychainProvider{}).Load()
+	afterKey, err := store.New(filepath.Join(home, ".querion", "connections.db"), store.FileKeyProvider{}).Load()
 	if err != nil || afterKey.KeyID != rekeyed.KeyID || !afterKey.Encrypted || len(afterKey.Config.Profiles) != 1 {
 		t.Fatalf("rekeyed store load: %+v %v", afterKey, err)
 	}
@@ -351,7 +351,7 @@ func TestCLIEndToEndWithMockedDaemon(t *testing.T) {
 
 	// An out-of-band store write is previewed and applied by `refresh`.
 	path := filepath.Join(home, ".querion", "connections.db")
-	if _, err := store.New(path, store.KeychainProvider{}).Save(store.Update{Mutate: func(c *config.Config) error {
+	if _, err := store.New(path, store.FileKeyProvider{}).Save(store.Update{Mutate: func(c *config.Config) error {
 		c.Profiles = append(c.Profiles, mockProfile("external"))
 		return nil
 	}}); err != nil {
@@ -383,7 +383,7 @@ func TestCLIEndToEndWithMockedDaemon(t *testing.T) {
 		t.Fatalf("status after refresh: %+v", stt)
 	}
 
-	// Token rotation updates the keychain token item; old tokens are rejected
+	// Token rotation updates the local token file; old tokens are rejected
 	// and later CLI commands pick up the new token.
 	oldTokens, err := tokens.Load()
 	if err != nil {
