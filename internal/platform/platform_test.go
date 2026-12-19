@@ -6,6 +6,7 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -244,5 +245,59 @@ func TestPKCE(t *testing.T) {
 	}
 	if fmt.Sprintf("%s", challenge) == verifier {
 		t.Fatal("challenge must differ from verifier")
+	}
+}
+
+func TestOpenSearchAuthorizerPolicy(t *testing.T) {
+	az := Authorizer{}
+	reader := Actor{Type: ActorUser, Subject: "u", Roles: []string{"read_only"}, Scopes: map[string]bool{
+		string(CapOpenSearchConnectionView): true,
+		string(CapOpenSearchSearchExecute):  true,
+		string(CapOpenSearchDocumentRead):   true,
+	}}
+	if err := az.Authorize(reader, CapOpenSearchSearchExecute, Resource{ConnectionID: "c1", AccessLevel: AccessRead, Enabled: true}); err != nil {
+		t.Fatalf("OpenSearch search read allowed: %v", err)
+	}
+	if err := az.Authorize(reader, CapOpenSearchSearchExecute, Resource{ConnectionID: "c1", AccessLevel: AccessNone, Enabled: true}); err == nil {
+		t.Fatal("missing OpenSearch ACL grant must deny")
+	}
+	if err := az.Authorize(reader, CapOpenSearchSearchExecute, Resource{ConnectionID: "c1", AccessLevel: AccessRead, Enabled: false}); err == nil {
+		t.Fatal("disabled OpenSearch connection must deny")
+	}
+	if err := az.Authorize(reader, CapOpenSearchDocumentWrite, Resource{ConnectionID: "c1", AccessLevel: AccessWrite, Enabled: true, AllowWrites: true}); err == nil {
+		t.Fatal("read-only role must not mutate OpenSearch")
+	}
+
+	developer := Actor{Type: ActorUser, Subject: "dev", Roles: []string{"developer"}, Scopes: map[string]bool{
+		string(CapOpenSearchDocumentWrite):    true,
+		string(CapOpenSearchIndexManage):      true,
+		string(CapOpenSearchClusterManage):    true,
+		string(CapOpenSearchSnapshotManage):   true,
+		string(CapOpenSearchSecurityManage):   true,
+		string(CapOpenSearchConnectionManage): true,
+	}}
+	if err := az.Authorize(developer, CapOpenSearchDocumentWrite, Resource{ConnectionID: "c1", AccessLevel: AccessWrite, Enabled: true, AllowWrites: false}); !errors.Is(err, ErrPolicy) {
+		t.Fatalf("allow_writes=false should return policy error, got %v", err)
+	}
+	if err := az.Authorize(developer, CapOpenSearchDocumentWrite, Resource{ConnectionID: "c1", AccessLevel: AccessWrite, Enabled: true, AllowWrites: true}); err != nil {
+		t.Fatalf("developer with write ACL and allow_writes should mutate: %v", err)
+	}
+	if err := az.Authorize(developer, CapOpenSearchDocumentWrite, Resource{ConnectionID: "c1", AccessLevel: AccessRead, Enabled: true, AllowWrites: true}); err == nil {
+		t.Fatal("read ACL must not permit OpenSearch mutation")
+	}
+	if err := az.Authorize(developer, CapOpenSearchConnectionManage, Resource{ConnectionID: "c1", AccessLevel: AccessRead, Enabled: true}); err == nil {
+		t.Fatal("read ACL must not permit OpenSearch connection management")
+	}
+	if err := az.Authorize(developer, CapOpenSearchConnectionManage, Resource{ConnectionID: "c1", AccessLevel: AccessFull, Enabled: true}); err != nil {
+		t.Fatalf("full ACL should delegate OpenSearch management: %v", err)
+	}
+	// Full connection ACL delegates management even without the management scope.
+	fullOnly := Actor{Type: ActorUser, Subject: "full", Roles: []string{"custom"}, Scopes: map[string]bool{}}
+	if err := az.Authorize(fullOnly, CapOpenSearchConnectionManage, Resource{ConnectionID: "c1", AccessLevel: AccessFull, Enabled: true}); err != nil {
+		t.Fatalf("full ACL delegation failed: %v", err)
+	}
+	admin := Actor{Type: ActorUser, Scopes: map[string]bool{"*": true}}
+	if err := az.Authorize(admin, CapOpenSearchSecurityManage, Resource{ConnectionID: "c1", AccessLevel: AccessRead, Enabled: true, AllowWrites: true}); err != nil {
+		t.Fatalf("admin should pass OpenSearch policy: %v", err)
 	}
 }

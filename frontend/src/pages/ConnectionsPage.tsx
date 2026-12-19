@@ -28,7 +28,15 @@ export default function ConnectionsPage() {
         if (view === "direct" && tunnel) return false;
         if (!needle) return true;
         const p = entry.profile;
-        return [p.name, p.connection.database, p.connection.host, p.connection.user, p.id]
+        return [
+          p.name,
+          p.connection.database,
+          p.connection.host,
+          p.connection.user,
+          p.connection.endpoint,
+          p.connection.engine,
+          p.id,
+        ]
           .filter(Boolean)
           .join(" ")
           .toLowerCase()
@@ -127,7 +135,7 @@ export default function ConnectionsPage() {
           <input
             value={filter}
             onChange={(event) => setFilter(event.target.value)}
-            placeholder="Search name, database, host, or user"
+            placeholder="Search name, endpoint, database, host, or user"
             aria-label="Filter connections"
           />
         </label>
@@ -159,7 +167,7 @@ export default function ConnectionsPage() {
           <h3>No connections available</h3>
           <p>
             {canCreate
-              ? "Add your first PostgreSQL profile. Querion validates it through the daemon before saving."
+              ? "Add your first PostgreSQL or OpenSearch connection. Querion validates it through the daemon before saving."
               : "You do not have access to any connections yet. Ask an administrator to grant read, write, or full access."}
           </p>
           {canCreate ? (

@@ -13,10 +13,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ghrushneshr25/querion/internal/common/registry"
 	"github.com/ghrushneshr25/querion/internal/config"
 	"github.com/ghrushneshr25/querion/internal/control"
-	"github.com/ghrushneshr25/querion/internal/registry"
-	"github.com/ghrushneshr25/querion/internal/secrets"
+	"github.com/ghrushneshr25/querion/internal/integrations/cloud/aws/secrets"
 	"github.com/ghrushneshr25/querion/internal/server"
 	"github.com/ghrushneshr25/querion/internal/store"
 	"github.com/ghrushneshr25/querion/internal/tokens"

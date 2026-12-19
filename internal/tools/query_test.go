@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ghrushneshr25/querion/internal/registry"
+	"github.com/ghrushneshr25/querion/internal/common/registry"
 )
 
 type fakeRows struct {

@@ -1,8 +1,8 @@
 package db
 
 import (
+	"github.com/ghrushneshr25/querion/internal/common/registry"
 	"github.com/ghrushneshr25/querion/internal/config"
-	"github.com/ghrushneshr25/querion/internal/registry"
 )
 
 // Session is an open database handle for one profile (engine plugin + connection).

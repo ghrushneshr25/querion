@@ -1,3 +1,6 @@
+export type OpenSearchDeploymentType = "self_managed" | "aws_service" | "aws_serverless";
+export type OpenSearchAuthType = "none" | "basic" | "api_key" | "aws_sigv4";
+
 export interface Connection {
   engine?: string;
   host: string;
@@ -9,11 +12,18 @@ export interface Connection {
   sslcert?: string;
   sslkey?: string;
   allow_insecure_tunnel_tls?: boolean;
+  endpoint?: string;
+  deployment_type?: OpenSearchDeploymentType;
+  auth_type?: OpenSearchAuthType;
+  request_timeout_seconds?: number;
+  connection_timeout_seconds?: number;
+  tls_insecure_skip_verify?: boolean;
 }
 
 export interface Credentials {
   provider: string;
   password?: string;
+  api_key?: string;
   secret_id?: string;
   profile?: string;
   region?: string;
@@ -43,6 +53,124 @@ export interface Profile {
   allow_writes: boolean;
   max_rows: number;
   enabled?: boolean;
+}
+
+export interface OpenSearchCapabilities {
+  version: string;
+  distribution?: string;
+  cluster_name?: string;
+  cluster_uuid?: string;
+  deployment_type?: string;
+  features: Record<string, boolean>;
+  plugins?: string[];
+  discovered_at?: string;
+}
+
+export interface FieldCondition {
+  field: string;
+  operator: "equals" | "not_equals" | "in" | "not_in" | "truthy" | "exists" | string;
+  value?: unknown;
+}
+
+export interface FieldVisibility {
+  all?: FieldCondition[];
+  any?: FieldCondition[];
+}
+
+export interface FieldOption {
+  value: string;
+  label: string;
+}
+
+export interface FieldSchema {
+  key: string;
+  label: string;
+  type: "text" | "number" | "checkbox" | "select" | "textarea" | "secret" | string;
+  section?: string;
+  placeholder?: string;
+  help?: string;
+  default?: unknown;
+  options?: FieldOption[];
+  value_type?: "boolean" | "string" | "number" | string;
+  required?: boolean;
+  visible_when?: FieldVisibility;
+  required_when?: FieldVisibility;
+  secret?: boolean;
+  env_ref?: boolean;
+  env_placeholder?: string;
+  clear_when_hidden?: boolean;
+  transform?: string;
+}
+
+export interface FormSection {
+  id: string;
+  title: string;
+  description?: string;
+  optional_group?: string;
+  optional_check?: string;
+  toggle_label?: string;
+  toggle_help?: string;
+}
+
+export interface IntegrationDefinition {
+  id: string;
+  name: string;
+  category: string;
+  provider: string;
+  version?: string;
+  description?: string;
+  capabilities?: string[];
+  supports_connections?: boolean;
+  default_profile?: Record<string, unknown>;
+  sections?: FormSection[];
+  fields?: FieldSchema[];
+}
+
+export interface IntegrationCatalogResponse {
+  schema_version?: string;
+  integrations: IntegrationDefinition[];
+}
+
+export interface OpenSearchOperationResponse {
+  operation: string;
+  class: "READ" | "MUTATION";
+  capability: string;
+  allow_writes: boolean;
+  method: string;
+  path: string;
+  status_code: number;
+  duration_ms: number;
+  partial_failure?: boolean;
+  body?: unknown;
+}
+
+export interface OpenSearchOperationInfo {
+  name: string;
+  class: "READ" | "MUTATION";
+  capability: string;
+  method: string;
+  path: string;
+  body_format: "none" | "json" | "ndjson";
+  requires?: string;
+  description: string;
+  required?: string[];
+  default_query?: Record<string, string>;
+}
+
+export interface OpenSearchAuditRecord {
+  timestamp: string;
+  connection_id: string;
+  connection: string;
+  operation: string;
+  class: string;
+  capability: string;
+  allow_writes: boolean;
+  status: string;
+  http_status?: number;
+  duration_ms: number;
+  error_kind?: string;
+  error?: string;
+  path?: string;
 }
 
 export interface ProfileEntry {
@@ -122,7 +250,21 @@ export type Capability =
   | "retention.manage"
   | "access.manage"
   | "roles.manage"
-  | "platform.manage";
+  | "platform.manage"
+  | "opensearch.connection.view"
+  | "opensearch.connection.manage"
+  | "opensearch.search.execute"
+  | "opensearch.document.read"
+  | "opensearch.document.write"
+  | "opensearch.index.read"
+  | "opensearch.index.manage"
+  | "opensearch.cluster.read"
+  | "opensearch.cluster.manage"
+  | "opensearch.snapshot.read"
+  | "opensearch.snapshot.manage"
+  | "opensearch.security.read"
+  | "opensearch.security.manage"
+  | "opensearch.audit.read";
 
 export interface ScopeInfo {
   name: string;
@@ -141,6 +283,20 @@ export const SCOPE_CATALOG: ScopeInfo[] = [
   { name: "access.manage", description: "Manage connection access grants for users and service accounts." },
   { name: "roles.manage", description: "Create and edit roles and their scopes." },
   { name: "platform.manage", description: "Manage platform settings such as query text capture and slow-query threshold." },
+  { name: "opensearch.connection.view", description: "View OpenSearch connection configuration." },
+  { name: "opensearch.connection.manage", description: "Create and modify OpenSearch connections and allow-writes access." },
+  { name: "opensearch.search.execute", description: "Execute OpenSearch Query DSL and search utilities." },
+  { name: "opensearch.document.read", description: "Read OpenSearch documents, mappings, aliases, and metadata." },
+  { name: "opensearch.document.write", description: "Create, update, delete, and bulk mutate OpenSearch documents." },
+  { name: "opensearch.index.read", description: "Inspect OpenSearch indexes, templates, data streams, and pipelines." },
+  { name: "opensearch.index.manage", description: "Manage OpenSearch indexes, mappings, aliases, templates, data streams, and pipelines." },
+  { name: "opensearch.cluster.read", description: "Inspect OpenSearch cluster health, settings, nodes, shards, and tasks." },
+  { name: "opensearch.cluster.manage", description: "Modify OpenSearch cluster settings and administrative state." },
+  { name: "opensearch.snapshot.read", description: "Inspect OpenSearch snapshot repositories and snapshots." },
+  { name: "opensearch.snapshot.manage", description: "Create, delete, and restore OpenSearch snapshots." },
+  { name: "opensearch.security.read", description: "Inspect OpenSearch security configuration." },
+  { name: "opensearch.security.manage", description: "Modify OpenSearch security configuration." },
+  { name: "opensearch.audit.read", description: "View OpenSearch operation audit history." },
 ];
 
 export type AccessLevel = "read" | "write" | "full";

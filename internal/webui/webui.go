@@ -152,6 +152,14 @@ func (s *Server) Register(mux *http.ServeMux) {
 	}
 }
 
+// WrapSession applies host validation, security headers, session auth and
+// CSRF checks to an additional API handler mounted by the daemon.
+func (s *Server) WrapSession(next http.Handler) http.Handler {
+	return s.securityHeaders(s.requireSession(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+	}))
+}
+
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	s.Register(mux)
@@ -329,6 +337,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 			hasSecret := store.HasInlineSecret(p)
 			if hasSecret {
 				p.Credentials.Password = ""
+				p.Credentials.APIKey = ""
 			}
 			entry := profileEntry{Profile: &p, HasInlineSecret: hasSecret}
 			if s.personalMode {
@@ -425,6 +434,12 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	if draft.Credentials.Password == "-" {
 		draft.Credentials.Password = ""
+	}
+	if draft.Credentials.APIKey == "" && existing.Credentials.APIKey != "" {
+		draft.Credentials.APIKey = existing.Credentials.APIKey
+	}
+	if draft.Credentials.APIKey == "-" {
+		draft.Credentials.APIKey = ""
 	}
 	fp, err := store.Fingerprint(existing)
 	if err != nil {
@@ -546,6 +561,13 @@ func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
 		if snap, err := s.store.Load(); err == nil {
 			if current, ok := findProfile(snap.Config, p.ID, p.Name); ok && current.Credentials.Provider == "inline" {
 				p.Credentials.Password = current.Credentials.Password
+			}
+		}
+	}
+	if p.Credentials.APIKey == "" && p.ID != "" {
+		if snap, err := s.store.Load(); err == nil {
+			if current, ok := findProfile(snap.Config, p.ID, p.Name); ok {
+				p.Credentials.APIKey = current.Credentials.APIKey
 			}
 		}
 	}

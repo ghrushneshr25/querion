@@ -8,8 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	_ "github.com/ghrushneshr25/querion/internal/builtin"
 	"github.com/ghrushneshr25/querion/internal/config"
+	_ "github.com/ghrushneshr25/querion/internal/integrations/database/auth/password"
+	_ "github.com/ghrushneshr25/querion/internal/integrations/database/postgres"
 )
 
 func testStore(t *testing.T) (*Store, *MemoryKeyProvider) {

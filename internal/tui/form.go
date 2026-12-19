@@ -10,7 +10,7 @@ import (
 
 	"github.com/ghrushneshr25/querion/internal/certs"
 	"github.com/ghrushneshr25/querion/internal/config"
-	"github.com/ghrushneshr25/querion/internal/ssmparams"
+	"github.com/ghrushneshr25/querion/internal/integrations/cloud/aws/ssmparams"
 	"github.com/ghrushneshr25/querion/internal/store"
 )
 

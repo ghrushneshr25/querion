@@ -1,0 +1,16 @@
+.git
+.gitignore
+.agents
+.grok
+skills-lock.json
+bin/
+docs/
+examples/
+frontend/node_modules/
+frontend/.vite/
+internal/ui/dist/
+*.test
+coverage.out
+.DS_Store
+.github
+scripts

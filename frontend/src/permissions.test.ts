@@ -51,3 +51,31 @@ test("missing connection access is denied by default", () => {
   assert.equal(resolveAccessLevel(baseSession, {}, "missing"), "none");
   assert.equal(canCapability(baseSession, {}, "connection.read", "missing"), false);
 });
+
+test("OpenSearch capabilities honor connection ACL levels and full delegation", () => {
+  const reader: SessionResponse = {
+    ...baseSession,
+    capabilities: [
+      "connection.read",
+      "opensearch.connection.view",
+      "opensearch.search.execute",
+      "opensearch.document.write",
+      "opensearch.connection.manage",
+    ],
+    connection_access: { c1: "read", c2: "full", c3: "write" },
+  };
+  assert.equal(canCapability(reader, {}, "opensearch.search.execute", "c1"), true);
+  assert.equal(canCapability(reader, {}, "opensearch.document.write", "c1"), false);
+  assert.equal(canCapability(reader, {}, "opensearch.document.write", "c3"), true);
+  assert.equal(canCapability(reader, {}, "opensearch.document.write", "c2"), true);
+  assert.equal(canCapability(reader, {}, "opensearch.connection.manage", "c3"), false);
+  assert.equal(canCapability(reader, {}, "opensearch.connection.manage", "c2"), true);
+
+  const fullAclOnly: SessionResponse = {
+    ...baseSession,
+    capabilities: [],
+    connection_access: { c2: "full" },
+  };
+  assert.equal(canCapability(fullAclOnly, {}, "opensearch.connection.manage", "c2"), true);
+  assert.equal(canCapability(fullAclOnly, {}, "opensearch.connection.manage", "c1"), false);
+});

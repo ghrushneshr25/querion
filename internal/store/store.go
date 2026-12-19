@@ -637,7 +637,7 @@ func flattenValue(prefix string, v any, out map[string]any) {
 
 func redactField(path string, v any) any {
 	lower := strings.ToLower(path)
-	if strings.Contains(lower, "password") || strings.Contains(lower, "secret") {
+	if strings.Contains(lower, "password") || strings.Contains(lower, "secret") || strings.Contains(lower, "api_key") {
 		if v != nil && v != "" {
 			return "[redacted]"
 		}
@@ -652,6 +652,9 @@ func redactProfile(p *config.Profile) *config.Profile {
 	cp := deepCopyProfile(*p)
 	if cp.Credentials.Password != "" {
 		cp.Credentials.Password = "[redacted]"
+	}
+	if cp.Credentials.APIKey != "" {
+		cp.Credentials.APIKey = "[redacted]"
 	}
 	if cp.Credentials.SecretID != "" {
 		cp.Credentials.SecretID = "[redacted]"
@@ -848,7 +851,14 @@ func RedactSummary(s *Snapshot) map[string]any {
 	return out
 }
 
-// HasInlineSecret reports whether a profile would store a plaintext password.
+// HasInlineSecret reports whether a profile would store a plaintext password
+// or API key.
 func HasInlineSecret(p config.Profile) bool {
-	return p.Credentials.Provider == "inline" && p.Credentials.Password != "" && !strings.Contains(p.Credentials.Password, "${")
+	if p.Credentials.Password != "" && p.Credentials.Provider == "inline" && !strings.Contains(p.Credentials.Password, "${") {
+		return true
+	}
+	if p.Credentials.APIKey != "" && !strings.Contains(p.Credentials.APIKey, "${") {
+		return true
+	}
+	return false
 }

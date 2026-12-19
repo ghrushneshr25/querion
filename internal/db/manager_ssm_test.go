@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ghrushneshr25/querion/internal/common/registry"
 	"github.com/ghrushneshr25/querion/internal/config"
-	"github.com/ghrushneshr25/querion/internal/registry"
 )
 
 // watchRunner simulates an SSM tunnel runner whose started tunnel can exit on

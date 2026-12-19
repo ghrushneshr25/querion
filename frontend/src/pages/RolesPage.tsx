@@ -21,6 +21,7 @@ import {
   type RoleInput,
   type ScopeInfo,
 } from "../types";
+import { APP_VERSION } from "../version";
 
 interface RoleFormState {
   originalName: string | null;
@@ -248,7 +249,7 @@ export default function RolesPage() {
                 </div>
                 {role.built_in ? (
                   <p className="muted small role-note">
-                    Built-in roles are seeded by Querion and cannot be edited in v0.2.0.
+                    {`Built-in roles are seeded by Querion and cannot be edited in v${APP_VERSION}.`}
                   </p>
                 ) : null}
               </article>

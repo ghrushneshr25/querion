@@ -132,6 +132,15 @@ func (h *HTTPServer) Register(mux *http.ServeMux) {
 	mux.Handle("/", wrappedSPA)
 }
 
+// WrapAuthenticated applies host validation, security headers, platform
+// authentication, CSRF checks, request auditing, and context enrichment to an
+// API handler (for example the OpenSearch REST surface).
+func (h *HTTPServer) WrapAuthenticated(next http.Handler) http.Handler {
+	return h.securityHeaders(h.requireAuth(func(w http.ResponseWriter, r *http.Request, _ Actor, _ string, _ bool) {
+		next.ServeHTTP(w, r)
+	}))
+}
+
 func (h *HTTPServer) register(mux *http.ServeMux, pattern string, fn func(http.ResponseWriter, *http.Request, Actor, string, bool), auth bool) {
 	var handler http.Handler
 	if auth {
@@ -270,6 +279,7 @@ func (h *HTTPServer) requireAuth(fn func(http.ResponseWriter, *http.Request, Act
 			return
 		}
 		ctx := h.App.EnrichContext(r.Context(), actor, reqID)
+		ctx = WithProtocol(ctx, meta.Protocol)
 		ctx, outcome := WithRequestOutcome(ctx)
 		r = r.WithContext(ctx)
 		sw := &platformStatusWriter{ResponseWriter: w, status: http.StatusOK}
@@ -669,6 +679,7 @@ func (h *HTTPServer) handleState(w http.ResponseWriter, r *http.Request, actor A
 			hasSecret := store.HasInlineSecret(cp)
 			if hasSecret {
 				cp.Credentials.Password = ""
+				cp.Credentials.APIKey = ""
 			}
 			level := levels[cp.ID]
 			pm := map[string]any{}
@@ -778,6 +789,13 @@ func (h *HTTPServer) handleConnections(w http.ResponseWriter, r *http.Request, a
 		if draft.Credentials.Password == "-" {
 			draft.Credentials.Password = ""
 		}
+		if draft.Credentials.APIKey == "" && existing.Credentials.APIKey != "" {
+			draft.Credentials.APIKey = existing.Credentials.APIKey
+		}
+		if draft.Credentials.APIKey == "-" {
+			draft.Credentials.APIKey = ""
+		}
+		oldWrites := existing.WritesAllowed()
 		fp, _ := store.Fingerprint(existing)
 		snap, err := h.App.Connections.Save(store.Update{
 			ExpectedRevision: req.ExpectedRevision, Profile: existing.Name, BaseFingerprint: fp, Base: existing, Draft: &draft,
@@ -796,6 +814,11 @@ func (h *HTTPServer) handleConnections(w http.ResponseWriter, r *http.Request, a
 			return
 		}
 		h.afterSave(r, actor, "connection.update", existing.ID, snap)
+		if existing.IsOpenSearch() && oldWrites != draft.AllowWrites {
+			h.audit(r, AuditEvent{EventType: "configuration", Operation: "opensearch.allow_writes.update", Status: "success", Protocol: "http",
+				ActorType: string(actor.Type), Subject: actor.Subject, ClientID: actor.ClientID, ConnectionID: existing.ID,
+				Metadata: json.RawMessage(`{"old_allow_writes":` + fmt.Sprint(oldWrites) + `,"new_allow_writes":` + fmt.Sprint(draft.AllowWrites) + `}`)})
+		}
 		h.respondSaved(w, r, actor, snap)
 	case "/api/connections/delete":
 		var req deleteReq
@@ -933,6 +956,13 @@ func (h *HTTPServer) handleTest(w http.ResponseWriter, r *http.Request, actor Ac
 		if snap, err := h.App.Connections.Load(); err == nil {
 			if cur, ok := findProfile(snap.Config, p.ID, p.Name); ok && cur.Credentials.Provider == "inline" {
 				p.Credentials.Password = cur.Credentials.Password
+			}
+		}
+	}
+	if p.Credentials.APIKey == "" && p.ID != "" {
+		if snap, err := h.App.Connections.Load(); err == nil {
+			if cur, ok := findProfile(snap.Config, p.ID, p.Name); ok {
+				p.Credentials.APIKey = cur.Credentials.APIKey
 			}
 		}
 	}

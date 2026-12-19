@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ghrushneshr25/querion/internal/apperrors"
+	apperrors "github.com/ghrushneshr25/querion/internal/common/errors"
 	"github.com/ghrushneshr25/querion/internal/config"
 	"github.com/ghrushneshr25/querion/internal/db"
 	"github.com/ghrushneshr25/querion/internal/platform"

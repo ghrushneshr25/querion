@@ -12,6 +12,7 @@ const (
 	ctxActor ctxKey = iota + 1
 	ctxApp
 	ctxRequestID
+	ctxProtocol
 )
 
 func WithActor(ctx context.Context, actor Actor) context.Context {
@@ -39,6 +40,17 @@ func WithRequestID(ctx context.Context, id uuid.UUID) context.Context {
 func RequestIDFromContext(ctx context.Context) (uuid.UUID, bool) {
 	id, ok := ctx.Value(ctxRequestID).(uuid.UUID)
 	return id, ok && id != uuid.Nil
+}
+
+// WithProtocol attaches the request protocol ("mcp", "http", ...) to ctx.
+func WithProtocol(ctx context.Context, protocol string) context.Context {
+	return context.WithValue(ctx, ctxProtocol, protocol)
+}
+
+// ProtocolFromContext returns the request protocol attached to ctx.
+func ProtocolFromContext(ctx context.Context) string {
+	p, _ := ctx.Value(ctxProtocol).(string)
+	return p
 }
 
 // EnrichContext attaches the platform app, authenticated actor, and request id.

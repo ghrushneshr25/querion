@@ -4,21 +4,29 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/ghrushneshr25/querion/internal/apperrors"
+	apperrors "github.com/ghrushneshr25/querion/internal/common/errors"
 	"github.com/ghrushneshr25/querion/internal/config"
 	"github.com/ghrushneshr25/querion/internal/control"
 	"github.com/ghrushneshr25/querion/internal/db"
+	"github.com/ghrushneshr25/querion/internal/integrations/search/opensearch"
 	"github.com/ghrushneshr25/querion/internal/platform"
 	"github.com/ghrushneshr25/querion/internal/tools"
 	"github.com/ghrushneshr25/querion/internal/version"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-func NewServer(manager *db.Manager) *sdkmcp.Server {
+func NewServer(manager *db.Manager, openSearchManagers ...*opensearch.Manager) *sdkmcp.Server {
 	server := sdkmcp.NewServer(&sdkmcp.Implementation{
 		Name:    "querion",
 		Version: version.Version,
 	}, nil)
+	var osManager *opensearch.Manager
+	for _, m := range openSearchManagers {
+		if m != nil {
+			osManager = m
+			break
+		}
+	}
 
 	schema := &tools.SchemaService{DB: manager}
 	queries := &tools.QueryService{DB: manager}
@@ -110,6 +118,10 @@ func NewServer(manager *db.Manager) *sdkmcp.Server {
 		return out, nil
 	})
 
+	if osManager != nil && osManager.HasConnections() {
+		registerOpenSearchTools(server, osManager)
+	}
+
 	return server
 }
 
@@ -131,8 +143,8 @@ func addTool[In, Out any](server *sdkmcp.Server, tool *sdkmcp.Tool, handle func(
 	})
 }
 
-func Run(ctx context.Context, manager *db.Manager) error {
-	server := NewServer(manager)
+func Run(ctx context.Context, manager *db.Manager, openSearchManagers ...*opensearch.Manager) error {
+	server := NewServer(manager, openSearchManagers...)
 	if err := server.Run(ctx, &sdkmcp.StdioTransport{}); err != nil && ctx.Err() == nil {
 		return fmt.Errorf("mcp server: %w", err)
 	}

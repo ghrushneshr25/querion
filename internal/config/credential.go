@@ -1,6 +1,6 @@
 package config
 
-import "github.com/ghrushneshr25/querion/internal/registry"
+import "github.com/ghrushneshr25/querion/internal/common/registry"
 
 // CredentialProfile maps a config profile to registry.CredentialProfile.
 func CredentialProfile(p *Profile) registry.CredentialProfile {

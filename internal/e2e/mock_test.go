@@ -11,9 +11,9 @@ import (
 	"time"
 
 	_ "github.com/ghrushneshr25/querion/internal/builtin"
+	"github.com/ghrushneshr25/querion/internal/common/registry"
 	"github.com/ghrushneshr25/querion/internal/config"
-	"github.com/ghrushneshr25/querion/internal/policy"
-	"github.com/ghrushneshr25/querion/internal/registry"
+	"github.com/ghrushneshr25/querion/internal/integrations/database/postgres/policy"
 )
 
 // The e2e tests exercise the real store, daemon, control API, MCP protocol,

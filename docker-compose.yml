@@ -1,0 +1,61 @@
+services:
+  querion:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: "${QUERION_IMAGE:-querion:local}"
+    ports:
+      - "8080:8080"
+    environment:
+      QUERION_EDITION: personal
+      QUERION_PERSONAL_AUTH: "${QUERION_PERSONAL_AUTH:-none}"
+      QUERION_PERSONAL_AUTH_FILE: /home/querion/.querion/personal-auth.json
+      # Demo-only convenience for the bundled postgres service.
+      PGPASSWORD: "${POSTGRES_PASSWORD:-querion}"
+    volumes:
+      - querion-data:/home/querion/.querion
+    depends_on:
+      postgres:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-querion}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-querion}"
+      POSTGRES_DB: "${POSTGRES_DB:-querion_demo}"
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-querion} -d ${POSTGRES_DB:-querion_demo}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  opensearch:
+    image: opensearchproject/opensearch:2.17.0
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+    ports:
+      - "${OPENSEARCH_PORT:-9200}:9200"
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9200/ >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+
+volumes:
+  querion-data:
+  postgres-data:
+  opensearch-data:

@@ -6,6 +6,28 @@ export const CONNECTION_SCOPES: ReadonlySet<Capability> = new Set<Capability>([
   "connection.execute_write",
   "activity.read",
   "activity.query_text.read",
+  "opensearch.connection.view",
+  "opensearch.connection.manage",
+  "opensearch.search.execute",
+  "opensearch.document.read",
+  "opensearch.document.write",
+  "opensearch.index.read",
+  "opensearch.index.manage",
+  "opensearch.cluster.read",
+  "opensearch.cluster.manage",
+  "opensearch.snapshot.read",
+  "opensearch.snapshot.manage",
+  "opensearch.security.read",
+  "opensearch.security.manage",
+  "opensearch.audit.read",
+]);
+
+const OPENSEARCH_WRITE_SCOPES: ReadonlySet<Capability> = new Set<Capability>([
+  "opensearch.document.write",
+  "opensearch.index.manage",
+  "opensearch.cluster.manage",
+  "opensearch.snapshot.manage",
+  "opensearch.security.manage",
 ]);
 
 export function roleSet(session: SessionResponse | null): Set<string> {
@@ -42,12 +64,30 @@ export function canCapability(
   capability: Capability,
   connectionId?: string,
 ): boolean {
-  if (!session || !capabilitySet(session).has(capability)) return false;
+  if (!session) return false;
+  const level = connectionId
+    ? resolveAccessLevel(session, connectionOverrides, connectionId)
+    : "none";
+  // Full connection access delegates management of that connection, matching
+  // the backend Authorizer and connection.manage behavior.
+  if (
+    connectionId &&
+    (capability === "connection.manage" || capability === "opensearch.connection.manage") &&
+    level === "full"
+  ) {
+    return true;
+  }
+  if (!capabilitySet(session).has(capability)) return false;
   if (!connectionId || isAdminSession(session) || !CONNECTION_SCOPES.has(capability)) {
     return true;
   }
-  const level = resolveAccessLevel(session, connectionOverrides, connectionId);
-  if (capability === "connection.execute_write") {
+  if (
+    capability === "connection.manage" ||
+    capability === "opensearch.connection.manage"
+  ) {
+    return level === "full";
+  }
+  if (capability === "connection.execute_write" || OPENSEARCH_WRITE_SCOPES.has(capability)) {
     return level === "write" || level === "full";
   }
   return level !== "none";

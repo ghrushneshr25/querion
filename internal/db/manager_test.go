@@ -10,8 +10,8 @@ import (
 	"time"
 
 	_ "github.com/ghrushneshr25/querion/internal/builtin"
+	"github.com/ghrushneshr25/querion/internal/common/registry"
 	"github.com/ghrushneshr25/querion/internal/config"
-	"github.com/ghrushneshr25/querion/internal/registry"
 )
 
 var registerFakeOnce sync.Once

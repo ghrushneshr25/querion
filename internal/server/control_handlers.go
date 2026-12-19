@@ -8,9 +8,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ghrushneshr25/querion/internal/apperrors"
+	apperrors "github.com/ghrushneshr25/querion/internal/common/errors"
+	"github.com/ghrushneshr25/querion/internal/config"
 	"github.com/ghrushneshr25/querion/internal/control"
 	"github.com/ghrushneshr25/querion/internal/db"
+	"github.com/ghrushneshr25/querion/internal/integrations/search/opensearch"
 	"github.com/ghrushneshr25/querion/internal/tokens"
 )
 
@@ -135,6 +137,36 @@ func (d *Daemon) handleTest(w http.ResponseWriter, r *http.Request) {
 	var req control.TestRequest
 	if err := decodeControlJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "request", "invalid test request")
+		return
+	}
+	var osProfile *config.Profile
+	if req.Draft != nil {
+		draft := *req.Draft
+		if draft.IsOpenSearch() {
+			if draft.Name == "" {
+				draft.Name = "draft"
+			}
+			osProfile = &draft
+		}
+	} else if p, ok := d.manager.Profile(req.Name); ok && p.IsOpenSearch() {
+		osProfile = p
+	}
+	if osProfile != nil {
+		result, osErr := opensearch.TestProfile(r.Context(), *osProfile)
+		if osErr != nil {
+			d.logError("test", osErr)
+		}
+		name := req.Name
+		if name == "" {
+			name = result.Name
+		}
+		res := control.TestResult{Name: name, Draft: req.Draft != nil, OK: result.OK, LatencyMS: result.LatencyMS, ErrorKind: result.ErrorKind, Error: result.Error}
+		if osErr != nil && res.Error == "" {
+			oe := opensearch.AsError(osErr)
+			res.ErrorKind = string(oe.Kind)
+			res.Error = oe.Message
+		}
+		writeJSON(w, http.StatusOK, res)
 		return
 	}
 	start := time.Now()
