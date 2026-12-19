@@ -32,6 +32,47 @@ func (s *stubRunner) Start(_ context.Context, p registry.TunnelProfile) (int, fu
 	return port, ln.Close, nil
 }
 
+type watchStubRunner struct {
+	stubRunner
+	done chan struct{}
+}
+
+func (s *watchStubRunner) StartWatch(ctx context.Context, p registry.TunnelProfile) (int, func() error, <-chan struct{}, error) {
+	port, stop, err := s.stubRunner.Start(ctx, p)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	s.done = make(chan struct{})
+	return port, stop, s.done, nil
+}
+
+func TestManagerEnsureWatchReturnsLivenessChannel(t *testing.T) {
+	run := &watchStubRunner{}
+	port, stop, done, err := NewManager(run).EnsureWatch(context.Background(), registry.TunnelProfile{
+		ProfileName: "profile-watch",
+		AWSProfile:  "aws-profile",
+		AWSRegion:   "us-east-1",
+		Target:      "i-abc",
+		Parameters: map[string]interface{}{
+			"host":       []string{"db.example.com"},
+			"portNumber": []string{"5432"},
+		},
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stop() }()
+	if port <= 0 || done == nil {
+		t.Fatalf("port=%d done=%v", port, done)
+	}
+	close(run.done)
+	select {
+	case <-done:
+	default:
+		t.Fatal("done channel was not closed")
+	}
+}
+
 func TestManagerAllocatesDistinctPorts(t *testing.T) {
 	run := &stubRunner{}
 	mgr := NewManager(run)

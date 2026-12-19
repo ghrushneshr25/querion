@@ -39,7 +39,7 @@ func openTransport(ctx context.Context, spec registry.TransportSpec, run registr
 		DocumentName: registry.StringOption(spec.Options, "document_name"),
 		Parameters:   params,
 	}
-	port, stop, err := ssm.NewManager(run).Ensure(ctx, tp, 0)
+	port, stop, done, err := ssm.NewManager(run).EnsureWatch(ctx, tp, 0)
 	if err != nil {
 		return registry.Endpoint{}, err
 	}
@@ -52,6 +52,7 @@ func openTransport(ctx context.Context, spec registry.TransportSpec, run registr
 		RemoteHost: ssmparams.Scalar(params, ssmparams.RemoteHostParameter),
 		RemotePort: remotePort,
 		Stop:       stop,
+		Done:       done,
 	}, nil
 }
 

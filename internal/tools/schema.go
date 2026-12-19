@@ -41,6 +41,9 @@ func (s *SchemaService) ListSchemas(ctx context.Context, in ListSchemasInput) (*
 	defer release()
 	schemas, err := sess.Engine.Dialect.ListSchemas(ctx, sess.DB)
 	if err != nil {
+		if db.IsConnectionError(err) {
+			s.DB.Invalidate(sess)
+		}
 		pe.finish(ctx, execFailureStatus(ctx), nil, nil, "database_error", err.Error())
 		return nil, apperrors.New(apperrors.KindDatabase, profile.Name, err.Error())
 	}
@@ -81,6 +84,9 @@ func (s *SchemaService) ListTables(ctx context.Context, in ListTablesInput) (*Li
 	}
 	tables, err := sess.Engine.Dialect.ListTables(ctx, sess.DB, schema)
 	if err != nil {
+		if db.IsConnectionError(err) {
+			s.DB.Invalidate(sess)
+		}
 		pe.finish(ctx, execFailureStatus(ctx), nil, nil, "database_error", err.Error())
 		return nil, apperrors.New(apperrors.KindDatabase, profile.Name, err.Error())
 	}
@@ -134,6 +140,9 @@ func (s *SchemaService) DescribeTable(ctx context.Context, in DescribeTableInput
 	}
 	cols, err := sess.Engine.Dialect.DescribeTable(ctx, sess.DB, schema, in.Table)
 	if err != nil {
+		if db.IsConnectionError(err) {
+			s.DB.Invalidate(sess)
+		}
 		pe.finish(ctx, execFailureStatus(ctx), nil, nil, "database_error", err.Error())
 		return nil, apperrors.New(apperrors.KindDatabase, profile.Name, err.Error())
 	}

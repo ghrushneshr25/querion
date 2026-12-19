@@ -32,6 +32,7 @@ type runtime struct {
 	mu           sync.Mutex
 	session      *Session
 	tunnelStop   func() error
+	tunnelDone   <-chan struct{}
 	initializing bool
 	initErr      error
 	initDone     chan struct{}
@@ -39,6 +40,8 @@ type runtime struct {
 	refs         int
 	retired      bool
 	drained      chan struct{}
+	stale        bool
+	staleDone    chan struct{}
 	closeOnce    sync.Once
 }
 
@@ -49,11 +52,43 @@ func (rt *runtime) releaseLease() {
 	if rt.refs > 0 {
 		rt.refs--
 	}
-	if rt.refs == 0 && rt.drained != nil {
-		close(rt.drained)
+	var oldSess *Session
+	var oldStop func() error
+	var staleWait chan struct{}
+	var drained chan struct{}
+	if rt.refs == 0 {
+		if rt.stale {
+			oldSess = rt.session
+			oldStop = rt.tunnelStop
+			rt.session = nil
+			rt.tunnelStop = nil
+			rt.tunnelDone = nil
+			rt.stale = false
+			staleWait = rt.staleDone
+			rt.staleDone = nil
+		}
+		drained = rt.drained
 		rt.drained = nil
 	}
 	rt.mu.Unlock()
+	if oldSess != nil || oldStop != nil {
+		closeSession(oldSess, oldStop)
+	}
+	if staleWait != nil {
+		close(staleWait)
+	}
+	if drained != nil {
+		close(drained)
+	}
+}
+
+func closeSession(sess *Session, stop func() error) {
+	if sess != nil && sess.DB != nil {
+		sess.DB.Close()
+	}
+	if stop != nil {
+		_ = stop()
+	}
 }
 
 func (rt *runtime) retire() {
@@ -84,14 +119,16 @@ func (rt *runtime) close() {
 		rt.mu.Lock()
 		sess := rt.session
 		stop := rt.tunnelStop
+		staleWait := rt.staleDone
 		rt.session = nil
 		rt.tunnelStop = nil
+		rt.tunnelDone = nil
+		rt.stale = false
+		rt.staleDone = nil
 		rt.mu.Unlock()
-		if sess != nil && sess.DB != nil {
-			sess.DB.Close()
-		}
-		if stop != nil {
-			_ = stop()
+		closeSession(sess, stop)
+		if staleWait != nil {
+			close(staleWait)
 		}
 	})
 }
@@ -245,6 +282,45 @@ func (m *Manager) Acquire(ctx context.Context, name string) (*Session, func(), e
 			return nil, nil, unknownProfileError(ctx, snap.cfg, name)
 		}
 		rt.mu.Lock()
+		if rt.session != nil && rt.tunnelDone != nil {
+			select {
+			case <-rt.tunnelDone:
+				rt.stale = true
+			default:
+			}
+		}
+		if rt.stale {
+			if rt.refs == 0 {
+				oldSess := rt.session
+				oldStop := rt.tunnelStop
+				staleWait := rt.staleDone
+				rt.session = nil
+				rt.tunnelStop = nil
+				rt.tunnelDone = nil
+				rt.stale = false
+				rt.staleDone = nil
+				rt.mu.Unlock()
+				m.mu.RUnlock()
+				closeSession(oldSess, oldStop)
+				if staleWait != nil {
+					close(staleWait)
+				}
+				continue
+			}
+			wait := rt.staleDone
+			if wait == nil {
+				wait = make(chan struct{})
+				rt.staleDone = wait
+			}
+			rt.mu.Unlock()
+			m.mu.RUnlock()
+			select {
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			case <-wait:
+			}
+			continue
+		}
 		if rt.session != nil {
 			rt.refs++
 			sess := rt.session
@@ -274,7 +350,7 @@ func (m *Manager) Acquire(ctx context.Context, name string) (*Session, func(), e
 		rt.mu.Unlock()
 		m.mu.RUnlock()
 
-		sess, stop, err := m.connectProfile(ctx, resolvedName, snap.cfg)
+		sess, stop, done, err := m.connectProfile(ctx, resolvedName, snap.cfg)
 
 		rt.mu.Lock()
 		if attempt == rt.attempt {
@@ -284,6 +360,8 @@ func (m *Manager) Acquire(ctx context.Context, name string) (*Session, func(), e
 			} else {
 				rt.session = sess
 				rt.tunnelStop = stop
+				rt.tunnelDone = done
+				rt.stale = false
 				rt.initErr = nil
 			}
 			if rt.initDone != nil {
@@ -295,16 +373,86 @@ func (m *Manager) Acquire(ctx context.Context, name string) (*Session, func(), e
 			if rt.refs > 0 {
 				rt.refs--
 			}
+			var drained chan struct{}
 			if rt.refs == 0 && rt.drained != nil {
-				close(rt.drained)
+				drained = rt.drained
 				rt.drained = nil
 			}
 			rt.mu.Unlock()
+			if drained != nil {
+				close(drained)
+			}
 			return nil, nil, err
 		}
 		rt.mu.Unlock()
+		if done != nil && sess != nil {
+			go m.watchTunnel(rt, sess, done)
+		}
 		return sess, rt.releaseLease, nil
 	}
+}
+
+func (m *Manager) watchTunnel(rt *runtime, sess *Session, done <-chan struct{}) {
+	select {
+	case <-done:
+		m.invalidateSession(rt, sess)
+	case <-m.lifeCtx.Done():
+	}
+}
+
+// Invalidate marks sess as unusable and clears it from the runtime so the next
+// Acquire recreates the tunnel and database session.
+func (m *Manager) Invalidate(sess *Session) {
+	if sess == nil {
+		return
+	}
+	m.mu.RLock()
+	snap := m.snapshot
+	m.mu.RUnlock()
+	if snap == nil {
+		return
+	}
+	for _, rt := range snap.runtimes {
+		rt.mu.Lock()
+		match := rt.session == sess
+		rt.mu.Unlock()
+		if match {
+			m.invalidateSession(rt, sess)
+			return
+		}
+	}
+}
+
+func (m *Manager) invalidateSession(rt *runtime, sess *Session) {
+	if rt == nil || sess == nil {
+		return
+	}
+	rt.mu.Lock()
+	if rt.session != sess || rt.retired || rt.stale {
+		rt.mu.Unlock()
+		return
+	}
+	rt.stale = true
+	if rt.refs == 0 {
+		oldSess := rt.session
+		oldStop := rt.tunnelStop
+		staleWait := rt.staleDone
+		rt.session = nil
+		rt.tunnelStop = nil
+		rt.tunnelDone = nil
+		rt.stale = false
+		rt.staleDone = nil
+		rt.mu.Unlock()
+		closeSession(oldSess, oldStop)
+		if staleWait != nil {
+			close(staleWait)
+		}
+		return
+	}
+	if rt.staleDone == nil {
+		rt.staleDone = make(chan struct{})
+	}
+	rt.mu.Unlock()
 }
 
 // Session is a convenience for tests and callers that do not consume rows.
@@ -317,14 +465,14 @@ func (m *Manager) Session(ctx context.Context, name string) (*Session, error) {
 	return sess, nil
 }
 
-func (m *Manager) connectProfile(ctx context.Context, name string, cfg *config.Config) (*Session, func() error, error) {
+func (m *Manager) connectProfile(ctx context.Context, name string, cfg *config.Config) (*Session, func() error, <-chan struct{}, error) {
 	p, ok := cfg.ProfileByName(name)
 	if !ok {
-		return nil, nil, apperrors.New(apperrors.KindUnknownProfile, name, "profile not found")
+		return nil, nil, nil, apperrors.New(apperrors.KindUnknownProfile, name, "profile not found")
 	}
 	eng, err := registry.Engine(p.EngineName())
 	if err != nil {
-		return nil, nil, apperrors.New(apperrors.KindValidation, name, err.Error())
+		return nil, nil, nil, apperrors.New(apperrors.KindValidation, name, err.Error())
 	}
 
 	connectCtx, cancel := context.WithCancel(ctx)
@@ -336,14 +484,14 @@ func (m *Manager) connectProfile(ctx context.Context, name string, cfg *config.C
 
 	transport, err := registry.OpenTransport(connectCtx, p.TransportSpec(), m.tunnel)
 	if err != nil {
-		return nil, nil, apperrors.New(apperrors.KindTunnel, name, err.Error())
+		return nil, nil, nil, apperrors.New(apperrors.KindTunnel, name, err.Error())
 	}
 	stop := transport.Stop
-	fail := func(err error) (*Session, func() error, error) {
+	fail := func(err error) (*Session, func() error, <-chan struct{}, error) {
 		if stop != nil {
 			_ = stop()
 		}
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	host := transport.Host
@@ -422,7 +570,7 @@ func (m *Manager) connectProfile(ctx context.Context, name string, cfg *config.C
 		Profile:     p,
 		Engine:      eng,
 		DB:          database,
-	}, stop, nil
+	}, stop, transport.Done, nil
 }
 
 // Reload builds and validates a new snapshot, then swaps it under the write lock.

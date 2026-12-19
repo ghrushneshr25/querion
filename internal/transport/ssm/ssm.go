@@ -33,6 +33,11 @@ func init() {
 type AWSCLI struct{}
 
 func (AWSCLI) Start(ctx context.Context, p registry.TunnelProfile) (int, func() error, error) {
+	port, stop, _, err := AWSCLI{}.StartWatch(ctx, p)
+	return port, stop, err
+}
+
+func (AWSCLI) StartWatch(ctx context.Context, p registry.TunnelProfile) (int, func() error, <-chan struct{}, error) {
 	document := p.DocumentName
 	if document == "" {
 		document = ssmparams.DefaultDocument
@@ -40,18 +45,18 @@ func (AWSCLI) Start(ctx context.Context, p registry.TunnelProfile) (int, func() 
 	params := copyParameters(p.Parameters)
 	localPortStr := ssmparams.Scalar(params, ssmparams.LocalPortParameter)
 	if localPortStr == "" {
-		return 0, nil, fmt.Errorf("localPortNumber must be set before starting SSM session")
+		return 0, nil, nil, fmt.Errorf("localPortNumber must be set before starting SSM session")
 	}
 	localPort, err := strconv.Atoi(localPortStr)
 	if err != nil || localPort <= 0 || localPort > 65535 {
-		return 0, nil, fmt.Errorf("invalid localPortNumber %q", localPortStr)
+		return 0, nil, nil, fmt.Errorf("invalid localPortNumber %q", localPortStr)
 	}
 	if !PortAvailable(localPort) {
-		return 0, nil, fmt.Errorf("local port %d is already in use; refusing to start tunnel", localPort)
+		return 0, nil, nil, fmt.Errorf("local port %d is already in use; refusing to start tunnel", localPort)
 	}
 	paramJSON, err := json.Marshal(params)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 
 	args := []string{
@@ -74,7 +79,7 @@ func (AWSCLI) Start(ctx context.Context, p registry.TunnelProfile) (int, func() 
 	cmd.Stderr = &stderr
 
 	if err := cmd.Start(); err != nil {
-		return 0, nil, fmt.Errorf("start aws ssm: %w: %s", err, processOutput(&stdout, &stderr))
+		return 0, nil, nil, fmt.Errorf("start aws ssm: %w: %s", err, processOutput(&stdout, &stderr))
 	}
 
 	wait := &processWait{done: make(chan struct{})}
@@ -105,10 +110,10 @@ func (AWSCLI) Start(ctx context.Context, p registry.TunnelProfile) (int, func() 
 
 	if err := waitForListen(ctx, localPort, readinessTimeout(), &stdout, &stderr, wait); err != nil {
 		_ = stop()
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 
-	return localPort, stop, nil
+	return localPort, stop, wait.done, nil
 }
 
 type processWait struct {
@@ -226,6 +231,13 @@ func NewManager(runner Runner) *Manager {
 }
 
 func (m *Manager) Ensure(ctx context.Context, p registry.TunnelProfile, fixedConnPort int) (int, func() error, error) {
+	port, stop, _, err := m.EnsureWatch(ctx, p, fixedConnPort)
+	return port, stop, err
+}
+
+// EnsureWatch starts a tunnel and returns a channel that closes when the
+// tunnel process exits (when the runner supports liveness reporting).
+func (m *Manager) EnsureWatch(ctx context.Context, p registry.TunnelProfile, fixedConnPort int) (int, func() error, <-chan struct{}, error) {
 	params := copyParameters(p.Parameters)
 	if fixedConnPort != 0 {
 		ssmparams.SetScalar(params, ssmparams.LocalPortParameter, strconv.Itoa(fixedConnPort))
@@ -233,18 +245,26 @@ func (m *Manager) Ensure(ctx context.Context, p registry.TunnelProfile, fixedCon
 	if ssmparams.Scalar(params, ssmparams.LocalPortParameter) == "" {
 		ephemeral, err := AllocateLocalPort()
 		if err != nil {
-			return 0, nil, err
+			return 0, nil, nil, err
 		}
 		ssmparams.SetScalar(params, ssmparams.LocalPortParameter, strconv.Itoa(ephemeral))
 	}
 
 	p.Parameters = params
-	port, stop, err := m.runner.Start(ctx, p)
+	var port int
+	var stop func() error
+	var done <-chan struct{}
+	var err error
+	if watched, ok := m.runner.(registry.WatchedTunnelRunner); ok {
+		port, stop, done, err = watched.StartWatch(ctx, p)
+	} else {
+		port, stop, err = m.runner.Start(ctx, p)
+	}
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
 	}
 	if fixedConnPort != 0 {
 		port = fixedConnPort
 	}
-	return port, stop, nil
+	return port, stop, done, nil
 }
