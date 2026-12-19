@@ -1,0 +1,12 @@
+/bin/
+*.exe
+.DS_Store
+.idea/
+.vscode/
+*.test
+coverage.out
+node_modules/
+frontend/.vite/
+.agents/
+.grok/
+skills-lock.json
