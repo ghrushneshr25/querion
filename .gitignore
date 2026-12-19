@@ -7,3 +7,6 @@
 coverage.out
 node_modules/
 frontend/.vite/
+.agents/
+.grok/
+skills-lock.json
