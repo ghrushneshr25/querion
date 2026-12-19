@@ -129,31 +129,50 @@ code {
 .brand {
   display: flex;
   align-items: center;
-  gap: 11px;
+  min-height: 80px;
   padding: 4px 8px;
 }
 
-.brand-mark {
-  width: 38px;
-  height: 38px;
-  object-fit: contain;
-  border-radius: 10px;
-  background: var(--panel-2);
-  border: 1px solid var(--border);
+.brand-logo {
+  display: block;
+  width: 196px;
+  height: auto;
 }
 
-.brand strong {
-  display: block;
-  font-size: 17px;
-  letter-spacing: -0.02em;
+.brand-logo-light,
+.brand-artwork-horizontal {
+  display: none;
 }
 
-.brand small {
+:root[data-theme="light"] .brand-logo-dark,
+:root[data-theme="light"] .brand-artwork-stacked {
+  display: none;
+}
+
+:root[data-theme="light"] .brand-logo-light {
   display: block;
-  color: var(--text-faint);
-  font-size: 11px;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+}
+
+.brand-artwork {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 148px;
+  margin-bottom: 4px;
+}
+
+.brand-artwork img {
+  height: auto;
+}
+
+.brand-artwork-stacked {
+  display: block;
+  width: 136px;
+}
+
+:root[data-theme="light"] .brand-artwork-horizontal {
+  display: block;
+  width: 224px;
 }
 
 .nav {
@@ -652,6 +671,17 @@ code {
   max-width: 520px;
   margin: 0 0 8px;
   color: var(--text-muted);
+}
+
+.empty-state-branded {
+  justify-items: center;
+  padding: 46px 40px;
+  text-align: center;
+}
+
+.empty-state-branded p {
+  margin-left: auto;
+  margin-right: auto;
 }
 
 .loading-card {

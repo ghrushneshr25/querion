@@ -1,0 +1,17 @@
+{
+  "name": "Querion",
+  "short_name": "Querion",
+  "description": "PostgreSQL connection manager and Infrastructure MCP server",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#080b12",
+  "theme_color": "#0e131d",
+  "icons": [
+    {
+      "src": "/logo-mark.png",
+      "sizes": "206x206",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
