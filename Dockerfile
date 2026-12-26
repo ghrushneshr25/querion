@@ -12,7 +12,7 @@ COPY frontend/ ./
 RUN mkdir -p /src/internal/ui/dist && npm run build
 
 # ---- Stage 2: build a static Go binary ------------------------------------
-FROM --platform=$BUILDPLATFORM golang:1.25-alpine AS backend
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS backend
 
 ARG TARGETOS
 ARG TARGETARCH
