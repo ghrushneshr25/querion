@@ -12,6 +12,8 @@ internal/integrations/
 ├── database/
 │   ├── postgres/              # PostgreSQL driver, dialect, policy, integration metadata
 │   │   └── policy/            # SQL classification and read/write/DDL policy
+│   ├── clickhouse/            # ClickHouse native driver, dialect, policy, integration metadata
+│   │   └── policy/            # ClickHouse SQL classification and read/write/DDL policy
 │   ├── auth/password/         # Inline/environment password authentication plugin
 │   └── transport/direct/      # Direct TCP transport plugin
 ├── search/
@@ -38,12 +40,13 @@ is outside `internal/integrations` in `internal/common`.
 | Integration | Category | Package(s) | Shared dependencies | Audit | Authorization | Complexity |
 | --- | --- | --- | --- | --- | --- | --- |
 | PostgreSQL | Database | `database/postgres`, `database/postgres/policy` | contracts/BaseProvider, models, capabilities, config, errors, registry | Common audit schema (via platform/tools SQL execution ledger) | Common evaluator via platform adapter + SQL dialect policy | Medium |
+| ClickHouse | Database | `database/clickhouse`, `database/clickhouse/policy` | contracts/BaseProvider, models, capabilities, config, errors, registry | Common audit schema (via platform/tools SQL execution ledger) | Common evaluator via platform adapter + SQL dialect policy | Medium |
 | Inline/password auth | Database auth plugin | `database/auth/password` | common errors, registry | N/A (auth material only) | Connection authorization enforced by platform/tools | Low |
 | Direct transport | Database transport plugin | `database/transport/direct` | common registry | N/A | N/A | Low |
 | AWS IAM / Secrets Manager / SSM | Cloud | `cloud/aws/iam`, `cloud/aws/secretsmanager`, `cloud/aws/secrets`, `cloud/aws/awssm`, `cloud/aws/ssm*` | common errors/registry; AWS SDK | N/A (credentials/transport; operations audited by consuming integration) | Authorization enforced by consuming integration/platform | Medium |
 | OpenSearch | Search | `search/opensearch`, `search/opensearch/config`, `search/opensearch/manifest` | contracts/BaseProvider, models, audit, authorization, capabilities, config, errors, registry | Common `audit.Event` via `audit.BuildEvent` + `audit.Persister` (`platform.App`/`MemoryPersister`) | Common evaluator via platform authorization + common access-mode read-only block; per-operation capability gating | High |
 
-All connection-capable providers (`postgres`, `opensearch`) and supporting
+All connection-capable providers (`postgres`, `clickhouse`, `opensearch`) and supporting
 cloud provider metadata (`aws`) implement `contracts.Provider` via
 `contracts.BaseProvider`, register capability descriptors and provider
 metadata in package `init`, and are blank-imported from `internal/builtin`.
@@ -59,6 +62,9 @@ Connection providers publish `models.Integration.Fields` and
 - `postgres`: connection fields, credential-provider conditional fields
   (`inline`, `aws_secrets_manager`, `aws_iam`), access policy, and an optional
   SSM transport group.
+- `clickhouse`: native protocol host/port/database fields, TLS fields,
+  inline/environment password authentication, and the shared read-only/read-write
+  access policy.
 - `opensearch`: endpoint/deployment/TLS/timeout fields, authentication-type
   conditional fields (`none`, `basic`, `api_key`, `aws_sigv4`), AWS fields,
   and read-only/read-write (`allow_writes`) select.
