@@ -110,6 +110,9 @@ func DefaultPath() (string, error) {
 
 func (s *Store) Path() string { return s.path }
 
+// Backend identifies this store implementation.
+func (s *Store) Backend() string { return "sqlite" }
+
 // Load reads, decrypts, normalizes, and validates the store.
 func (s *Store) Load() (*Snapshot, error) {
 	ctx := context.Background()
@@ -381,6 +384,11 @@ func (s *Store) DisableEncryption() (*Snapshot, error) {
 }
 
 func (s *Store) conflict(current *Snapshot, u Update) error {
+	return buildConflict(current, u)
+}
+
+// buildConflict is shared by the SQLite and PostgreSQL stores.
+func buildConflict(current *Snapshot, u Update) error {
 	c := &Conflict{
 		Revision:    current.Revision,
 		ContentHash: current.ContentHash,

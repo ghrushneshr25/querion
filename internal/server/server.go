@@ -84,6 +84,7 @@ type Daemon struct {
 	descriptorPath string
 	logger         *log.Logger
 	book           *logbook.Logger
+	storeClose     func()
 	secrets        *secrets.Resolver
 	tunnel         registry.TunnelRunner
 	workerCtx      context.Context
@@ -116,9 +117,27 @@ func New(opts Options) (*Daemon, error) {
 	if opts.Store == nil && opts.Platform != nil {
 		opts.Store = opts.Platform.Connections
 	}
+	var storeClose func()
 	if opts.Store == nil {
-		opts.Store = store.New(filepath.Join(qdir, "connections.db"), store.FileKeyProvider{})
+		if dsn := store.PersonalStoreURL(); dsn != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			pgStore, err := store.NewPostgres(ctx, dsn, store.FileKeyProvider{})
+			cancel()
+			if err != nil {
+				return nil, err
+			}
+			opts.Store = pgStore
+			storeClose = pgStore.Close
+		} else {
+			opts.Store = store.New(filepath.Join(qdir, "connections.db"), store.FileKeyProvider{})
+		}
 	}
+	keepStore := false
+	defer func() {
+		if !keepStore && storeClose != nil {
+			storeClose()
+		}
+	}()
 	if opts.Version == "" {
 		opts.Version = version.Version
 	}
@@ -228,6 +247,7 @@ func New(opts Options) (*Daemon, error) {
 		descriptorPath: filepath.Join(qdir, "server.json"),
 		logger:         opts.Logger,
 		book:           book,
+		storeClose:     storeClose,
 		secrets:        opts.Secrets,
 		tunnel:         opts.Tunnel,
 		workerCtx:      context.Background(),
@@ -277,6 +297,7 @@ func New(opts Options) (*Daemon, error) {
 		go d.platformWorker()
 	}
 	keepBook = true
+	keepStore = true
 	d.logInfof("server", "daemon started url=%s generation=%d", d.url, mgr.Generation())
 	if startupErr != "" {
 		d.logErrorf("server", "startup store error: %s", startupErr)
@@ -367,6 +388,9 @@ func (d *Daemon) Stop() error {
 		_ = d.manager.Close()
 		if d.opensearch != nil {
 			d.opensearch.Close()
+		}
+		if d.storeClose != nil {
+			d.storeClose()
 		}
 		d.logInfof("server", "daemon stopped")
 		d.removeOwnDescriptor()

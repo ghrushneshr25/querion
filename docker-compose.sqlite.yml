@@ -1,0 +1,19 @@
+services:
+  querion:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: "${QUERION_IMAGE:-querion:local}"
+    ports:
+      - "8080:8080"
+    environment:
+      QUERION_EDITION: personal
+      QUERION_PERSONAL_AUTH: "${QUERION_PERSONAL_AUTH:-none}"
+      QUERION_PERSONAL_AUTH_FILE: /home/querion/.querion/personal-auth.json
+      QUERION_PERSONAL_STORE_URL: ""
+    volumes:
+      - querion-data:/home/querion/.querion
+    restart: unless-stopped
+
+volumes:
+  querion-data:

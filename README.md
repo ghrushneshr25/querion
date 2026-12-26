@@ -8,6 +8,7 @@ Querion is a local PostgreSQL and OpenSearch connection manager and [Model Conte
 - Node.js 20.19+ and npm are required only when developing or rebuilding the embedded web dashboard; released Go builds and tests use the committed `internal/ui/dist` assets and do not need Node.js at runtime
 - PostgreSQL and/or OpenSearch reachable from your machine (OpenSearch 1.x/2.x, AWS OpenSearch Service, or AWS OpenSearch Serverless)
 - Local `0600` files under `~/.querion` for Personal daemon tokens, optional store encryption keys, and Personal password credentials (created on demand; no OS keychain is used)
+- A PostgreSQL 12+ database when using the optional Personal PostgreSQL store (`QUERION_PERSONAL_STORE_URL`) instead of local SQLite
 - For AWS-backed profiles: [AWS CLI v2](https://docs.aws.amazon.com/cli/), [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html), and named profiles in `~/.aws/credentials` / `~/.aws/config`
 
 ## Install
@@ -40,10 +41,12 @@ The documented install path assumes the repository is `databahn/querion`.
 
 The `Dockerfile` uses a three-stage build: Node builds the embedded React dashboard, Go builds a stripped static binary with the freshly built assets, and the runtime image contains only that binary plus `ca-certificates` on Alpine. No Node, npm, Go toolchain, source tree, or `node_modules` is shipped in the final image. The container runs as non-root UID `10001` and persists state in `/home/querion/.querion`.
 
-### Docker Compose quick start (Querion + PostgreSQL + OpenSearch)
+### Docker Compose quick start (Querion + PostgreSQL store)
+
+`docker-compose.yml` runs only the services required for Querion: the Querion daemon/dashboard and its PostgreSQL Personal connection store. Add your own target databases from the dashboard or CLI.
 
 ```bash
-# Build images and start Querion with demo PostgreSQL and OpenSearch services.
+# Build images and start Querion with its PostgreSQL store.
 docker compose up --build -d
 
 # Follow startup logs and wait for health checks.
@@ -53,29 +56,22 @@ docker compose logs -f querion
 open http://localhost:8080
 ```
 
-Add the bundled demo connections from another terminal so the UI has something to query:
-
-```bash
-docker compose exec querion querion connections add \
-  --name local-postgres \
-  --host postgres --port 5432 --database querion_demo \
-  --user querion --password-env PGPASSWORD
-
-docker compose exec querion querion connections add \
-  --name local-opensearch \
-  --engine opensearch --endpoint http://opensearch:9200 \
-  --deployment-type self_managed --auth-type none
-```
-
-Both connections are read-only by default (`allow_writes=false`). Enable writes from the connection editor or by passing `--allow-writes`; create/delete indexes and documents in the OpenSearch workspace or via `querion opensearch ...`.
-
 | Service | Address from host | Address from Querion container |
 |---|---|---|
 | Querion UI/API/MCP | `http://localhost:8080` | `http://127.0.0.1:8080` |
-| PostgreSQL 16 | `localhost:5432` | `postgres:5432` (db/user/password: `querion_demo` / `querion` / `querion`) |
-| OpenSearch 2.17 | `http://localhost:9200` | `http://opensearch:9200` |
+| PostgreSQL 16 (Querion store) | `localhost:5432` | `postgres:5432` (db/user/password: `querion` / `querion` / `querion`) |
 
-Optional environment overrides: `POSTGRES_PORT`, `OPENSEARCH_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`.
+Optional environment overrides: `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`.
+
+### Docker Compose quick start (Querion + SQLite)
+
+To run only Querion with the local SQLite store, use `docker-compose.sqlite.yml`. No PostgreSQL service is started; connection profiles live in the `querion-data` volume at `/home/querion/.querion/connections.db`.
+
+```bash
+docker compose -f docker-compose.sqlite.yml up --build -d
+```
+
+Keep the `querion-data` volume if you want SQLite connections to survive container or pod recreation.
 
 > Keep the Querion container port mapped as `8080:8080` (the host guard validates the request host and port; mapping a different host port to container port `8080` is rejected).
 
@@ -143,7 +139,7 @@ docker run --rm -i -v querion-data:/home/querion/.querion querion:local serve --
 
 The default container command is `querion ui --host 0.0.0.0 --port 8080 --no-open`. Override it by appending another command to `docker run` or editing `command:` in Compose.
 
-Stop and remove demo data with `docker compose down -v`. The Compose credentials and disabled OpenSearch security plugin are for local development only; use strong credentials and enable OpenSearch native security/TLS for shared environments.
+Stop and remove demo data with `docker compose down -v`. The Compose credentials are for local development only; use strong credentials for shared environments.
 
 ## First run
 
@@ -233,7 +229,22 @@ Vite listens on `http://127.0.0.1:5173` and proxies `/api` and `/login` to `http
 
 ## Connections and storage
 
-Connections live in the SQLite database `~/.querion/connections.db` inside a `0700` directory. The database file is `0600` (its WAL/SHM sidecars are kept `0600` too).
+In Personal edition, connections live in the SQLite database `~/.querion/connections.db` inside a `0700` directory by default. The database file is `0600` (its WAL/SHM sidecars are kept `0600` too).
+
+### Personal PostgreSQL store
+
+Set `QUERION_PERSONAL_STORE_URL` to a PostgreSQL connection string to store Personal connection profiles, credentials, and metadata in PostgreSQL instead of the local SQLite file. This keeps connections available when the container, pod, or `~/.querion` volume is recreated or deleted:
+
+```bash
+export QUERION_PERSONAL_STORE_URL='postgres://querion:secret@db.example.com:5432/querion?sslmode=require'
+querion serve --ui --host 0.0.0.0 --port 8080
+```
+
+The bundled `docker-compose.yml` already configures this PostgreSQL store automatically when run with `docker compose up --build -d`.
+
+The daemon, `querion ui` / `serve`, CLI commands, TUI, stdio mode, and embedded web dashboard all use the same configured store. The PostgreSQL store creates and manages its own tables (`personal_store_meta` and `personal_store_profiles`) automatically and does not require the Commercial platform schema or migrations. Multiple Querion instances configured with the same URL share the store with revision/fingerprint conflict detection. Connection writes are serialized with a PostgreSQL advisory lock.
+
+The local `~/.querion` directory is still used for runtime files such as the daemon descriptor (`server.json`), Personal daemon tokens (`tokens.json`), `personal-auth.json`, logs, the start lock, and optional store encryption keys; those are recreated or configured separately after a volume loss. If you enable store encryption with a PostgreSQL store, keep the key directory (`QUERION_KEY_DIR`) outside the ephemeral volume or back it up, because encrypted payloads cannot be read without the key. Without `QUERION_PERSONAL_STORE_URL`, Personal edition uses the SQLite store below.
 
 By default the store is a plaintext SQLite database so it works without a local key file dependency. **Encryption is opt-in.** Enable it from the TUI (**7) Encryption**) or with:
 
@@ -453,7 +464,7 @@ go test -tags=integration ./...
 ## Security notes
 
 - Personal edition daemon tokens live in `~/.querion/tokens.json` at `0600` (override with `QUERION_TOKEN_FILE`) and are written atomically; corrupt files are reported rather than overwritten. The daemon descriptor carries only the token generation. Commercial edition does not write Personal tokens: MCP uses per-user `client_id`/`client_secret` credentials (stored server-side as SHA-256 hashes, shown once), and control endpoints require `QUERION_TOKEN`.
-- The default SQLite store is plaintext at `0600`. Enable encryption when the database may be backed up, synced, or read by another OS user. Encryption protects profile payloads at rest; it does not stop malware running as you, which can ask the local key file or the daemon.
+- The default SQLite store is plaintext at `0600`. Enable encryption when the database may be backed up, synced, or read by another OS user. Encryption protects profile payloads at rest; it does not stop malware running as you, which can ask the local key file or the daemon. With `QUERION_PERSONAL_STORE_URL`, connection payloads are stored in PostgreSQL with the same optional AES-256-GCM envelope; use a TLS-protected PostgreSQL connection and database access controls, and persist or back up `QUERION_KEY_DIR` if encryption is enabled.
 - Inline plaintext passwords require an explicit per-entry confirmation. Prefer `${ENV}` or Secrets Manager references. OpenSearch API keys are treated as inline secrets: they are encrypted/redacted in store snapshots, omitted from state/profile APIs, and never returned in plaintext.
 - OpenSearch connection policy (`allow_writes`) is enforced locally before RBAC, capability discovery, or any HTTP request to OpenSearch. Blocked mutations and denied/unknown capability attempts are written to audit/execution history; native OpenSearch permissions are additionally enforced by the cluster.
 - MCP transcripts may contain query results; treat dev databases accordingly.
