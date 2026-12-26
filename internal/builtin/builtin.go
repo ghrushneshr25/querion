@@ -9,6 +9,7 @@ import (
 	_ "github.com/databahn/querion/internal/integrations/cloud/aws/secretsmanager"
 	_ "github.com/databahn/querion/internal/integrations/cloud/aws/ssmtransport"
 	_ "github.com/databahn/querion/internal/integrations/database/auth/password"
+	_ "github.com/databahn/querion/internal/integrations/database/clickhouse"
 	_ "github.com/databahn/querion/internal/integrations/database/postgres"
 	_ "github.com/databahn/querion/internal/integrations/database/transport/direct"
 	_ "github.com/databahn/querion/internal/integrations/search/opensearch"

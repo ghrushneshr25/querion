@@ -175,9 +175,12 @@ func (r *root) connectionsAddCmd() *cobra.Command {
 			if name == "" || database == "" {
 				return fmt.Errorf("--name and --database are required")
 			}
+			if engine == config.EngineClickHouse && !cmd.Flags().Changed("port") {
+				port = 9000
+			}
 			p = config.Profile{
 				Name:        name,
-				Connection:  config.Connection{Host: host, Port: port, Database: database, User: user, SSLMode: sslmode},
+				Connection:  config.Connection{Engine: engine, Host: host, Port: port, Database: database, User: user, SSLMode: sslmode},
 				Credentials: config.Credentials{Provider: "inline"},
 				AllowWrites: allowWrites,
 				MaxRows:     maxRows,
@@ -217,16 +220,16 @@ func (r *root) connectionsAddCmd() *cobra.Command {
 	}}
 	cmd.Flags().StringVar(&name, "name", "", "connection name")
 	cmd.Flags().StringVar(&host, "host", "127.0.0.1", "database host")
-	cmd.Flags().IntVar(&port, "port", 5432, "database port")
+	cmd.Flags().IntVar(&port, "port", 5432, "database port (default 5432; 9000 for clickhouse)")
 	cmd.Flags().StringVar(&database, "database", "", "database name")
 	cmd.Flags().StringVar(&user, "user", "", "database user")
 	cmd.Flags().StringVar(&passwordEnv, "password-env", "", "environment variable containing the password")
-	cmd.Flags().StringVar(&sslmode, "sslmode", "verify-full", "PostgreSQL sslmode; use require or disable to skip certificate validation")
+	cmd.Flags().StringVar(&sslmode, "sslmode", "verify-full", "PostgreSQL/ClickHouse sslmode; use require or disable to skip certificate validation")
 	cmd.Flags().BoolVar(&allowWrites, "allow-writes", false, "allow DML")
 	cmd.Flags().IntVar(&maxRows, "max-rows", 1000, "row cap")
 	cmd.Flags().StringVar(&fromJSON, "from-json", "", "read a full profile JSON from a file or -")
 	cmd.Flags().BoolVar(&skipTest, "skip-test", false, "save without validating the connection")
-	cmd.Flags().StringVar(&engine, "engine", "postgres", "connection engine: postgres or opensearch")
+	cmd.Flags().StringVar(&engine, "engine", "postgres", "connection engine: postgres, clickhouse, or opensearch")
 	cmd.Flags().StringVar(&endpoint, "endpoint", "", "OpenSearch endpoint URL")
 	cmd.Flags().StringVar(&deploymentType, "deployment-type", config.DeploymentSelfManaged, "OpenSearch deployment type: self_managed, aws_service, or aws_serverless")
 	cmd.Flags().StringVar(&authType, "auth-type", config.AuthTypeNone, "OpenSearch authentication type: none, basic, api_key, or aws_sigv4")
@@ -396,7 +399,7 @@ func (r *root) connectionsEditCmd() *cobra.Command {
 	cmd.Flags().StringVar(&database, "database", "", "database name")
 	cmd.Flags().StringVar(&user, "user", "", "database user")
 	cmd.Flags().StringVar(&passwordEnv, "password-env", "", "environment variable containing the password; empty clears it")
-	cmd.Flags().StringVar(&sslmode, "sslmode", "", "PostgreSQL sslmode")
+	cmd.Flags().StringVar(&sslmode, "sslmode", "", "PostgreSQL/ClickHouse sslmode")
 	cmd.Flags().BoolVar(&allowWrites, "allow-writes", false, "allow DML/mutations (same as OpenSearch read & write mode)")
 	cmd.Flags().IntVar(&maxRows, "max-rows", 0, "row cap")
 	cmd.Flags().StringVar(&fromJSON, "from-json", "", "read a full replacement profile JSON from a file or -")
