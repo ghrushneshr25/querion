@@ -4,7 +4,7 @@ Querion is a local PostgreSQL and OpenSearch connection manager and [Model Conte
 
 ## Requirements
 
-- Go 1.25+ to build
+- Go 1.27+ to build
 - Node.js 20.19+ and npm are required only when developing or rebuilding the embedded web dashboard; released Go builds and tests use the committed `internal/ui/dist` assets and do not need Node.js at runtime
 - PostgreSQL and/or OpenSearch reachable from your machine (OpenSearch 1.x/2.x, AWS OpenSearch Service, or AWS OpenSearch Serverless)
 - Local `0600` files under `~/.querion` for Personal daemon tokens, optional store encryption keys, and Personal password credentials (created on demand; no OS keychain is used)
