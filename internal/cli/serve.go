@@ -100,11 +100,11 @@ func runStdio(ctx context.Context) error {
 		defer osManager.Close()
 		return mcp.Run(ctx, manager, osManager)
 	}
-	path, err := store.DefaultPath()
+	st, closeStore, err := store.OpenPersonal(store.FileKeyProvider{})
 	if err != nil {
 		return err
 	}
-	st := store.New(path, store.FileKeyProvider{})
+	defer closeStore()
 	snap, err := st.Load()
 	if err != nil {
 		return err
@@ -169,9 +169,13 @@ func buildServerOptions(ctx context.Context, addr string, ui bool) (server.Optio
 		}
 		return server.Options{Addr: addr, UI: ui, Platform: app, Store: app.Connections}, func() { app.Close() }, nil
 	}
+	st, closeStore, err := store.OpenPersonal(store.FileKeyProvider{})
+	if err != nil {
+		return server.Options{}, nil, err
+	}
 	return server.Options{
-		Addr: addr, UI: ui, PersonalAuth: edition.PersonalAuthMode(), PersonalAuthFile: edition.PersonalAuthFile(),
-	}, func() {}, nil
+		Addr: addr, UI: ui, Store: st, PersonalAuth: edition.PersonalAuthMode(), PersonalAuthFile: edition.PersonalAuthFile(),
+	}, closeStore, nil
 }
 
 func (r *root) printUIBanner(d *server.Daemon) string {

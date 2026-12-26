@@ -240,10 +240,16 @@ func (s *Server) handlePersonalNotFound(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handlePersonalStatus(w http.ResponseWriter, r *http.Request) {
+	engine := "sqlite"
+	if b, ok := s.store.(interface{ Backend() string }); ok {
+		if name := b.Backend(); name != "" {
+			engine = name
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"edition": "personal", "version": version.Version, "instance_id": "personal", "auth_provider": "personal",
 		"identity_provider": "personal", "db_health": map[string]any{"ok": true},
-		"database": map[string]any{"ok": true, "engine": "sqlite"},
+		"database": map[string]any{"ok": true, "engine": engine},
 		"sso":      map[string]any{"status": "not used"},
 	})
 }

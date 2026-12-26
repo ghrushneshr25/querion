@@ -368,11 +368,7 @@ func openStore() (store.ConfigStore, func(), error) {
 		}
 		return app.Connections, func() { app.Close() }, nil
 	}
-	path, err := store.DefaultPath()
-	if err != nil {
-		return nil, nil, err
-	}
-	return store.New(path, store.FileKeyProvider{}), func() {}, nil
+	return store.OpenPersonal(store.FileKeyProvider{})
 }
 
 func readFileOrStdin(path string, stdin io.Reader) ([]byte, error) {

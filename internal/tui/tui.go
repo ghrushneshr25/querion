@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"time"
 
@@ -159,8 +160,16 @@ func New(opts Options) *Model {
 		screen:      screenMain,
 	}
 	if opts.Store != nil {
-		if book, err := logbook.Open(filepath.Dir(opts.Store.Path())); err == nil {
-			m.book = book
+		dir := ""
+		if p := opts.Store.Path(); p != "" {
+			dir = filepath.Dir(p)
+		} else if home, err := os.UserHomeDir(); err == nil {
+			dir = filepath.Join(home, ".querion")
+		}
+		if dir != "" {
+			if book, err := logbook.Open(dir); err == nil {
+				m.book = book
+			}
 		}
 	}
 	if opts.DaemonErr != nil {
