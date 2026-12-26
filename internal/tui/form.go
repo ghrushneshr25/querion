@@ -71,9 +71,9 @@ func newFormModel(base *config.Profile, editing bool, width, height int) *formMo
 	}
 	f.fields = []*formField{
 		textField("name", "Name", "A unique profile name.", stringValue(base, func(p *config.Profile) string { return p.Name })),
-		textField("engine", "Engine", "Database engine. Postgres is the built-in default.", stringValueDefault(base, func(p *config.Profile) string { return p.EngineName() }, "postgres")),
+		textField("engine", "Engine", "Database engine: postgres (default), clickhouse, or opensearch.", stringValueDefault(base, func(p *config.Profile) string { return p.EngineName() }, "postgres")),
 		textField("host", "Host", "Database host. For SSM tunnels this is set to loopback automatically.", stringValueDefault(base, func(p *config.Profile) string { return p.Connection.Host }, "127.0.0.1")),
-		textField("port", "Port", "Database port. For SSM tunnels use the remote port and set a local port below.", intValue(base, func(p *config.Profile) int { return p.Connection.Port }, 5432)),
+		textField("port", "Port", "Database port. Postgres 5432, ClickHouse 9000 (9440 TLS). For SSM tunnels use the remote port and set a local port below.", intValue(base, func(p *config.Profile) int { return p.Connection.Port }, 5432)),
 		textField("database", "Database", "Leave blank to list databases from the server when you save.", stringValue(base, func(p *config.Profile) string { return p.Connection.Database })),
 		selectField("sslmode", "SSL mode", "verify-full is the default. Choose require or disable explicitly to skip certificate validation.", []string{"disable", "allow", "prefer", "require", "verify-ca", "verify-full"}, stringValueDefault(base, func(p *config.Profile) string { return p.Connection.SSLMode }, "verify-full")),
 		selectField("ssl_ca", "CA source", "Choose the server CA trust source. AWS RDS is embedded and needs no file.", caOptions, caChoiceValue(base)),

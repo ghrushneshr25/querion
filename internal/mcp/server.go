@@ -33,12 +33,12 @@ func NewServer(manager *db.Manager, openSearchManagers ...*opensearch.Manager) *
 
 	addTool(server, &sdkmcp.Tool{
 		Name:        "list_schemas",
-		Description: "List PostgreSQL schemas visible to the connection profile (read-only catalog access).",
+		Description: "List schemas or databases visible to the connection profile (read-only catalog access). Supports PostgreSQL and ClickHouse profiles.",
 	}, schema.ListSchemas)
 
 	addTool(server, &sdkmcp.Tool{
 		Name:        "list_tables",
-		Description: "List base tables in a schema for a named profile (default schema public).",
+		Description: "List tables in a schema or database for a named profile (default schema is public for PostgreSQL and the connection database for ClickHouse).",
 	}, schema.ListTables)
 
 	addTool(server, &sdkmcp.Tool{
@@ -48,7 +48,7 @@ func NewServer(manager *db.Manager, openSearchManagers ...*opensearch.Manager) *
 
 	addTool(server, &sdkmcp.Tool{
 		Name:        "execute_read_query",
-		Description: "Run a single SELECT or EXPLAIN on a profile. DML and DDL are rejected.",
+		Description: "Run a single read-only SQL statement (SELECT, SHOW, DESCRIBE, or EXPLAIN) on a profile. DML and DDL are rejected.",
 	}, queries.ExecuteRead)
 
 	addTool(server, &sdkmcp.Tool{

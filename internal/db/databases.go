@@ -30,8 +30,12 @@ func ListDatabases(ctx context.Context, p config.Profile, sec *secrets.Resolver,
 			candidates = append(candidates, name)
 		}
 	}
-	add("postgres")
-	add("template1")
+	if p.IsClickHouse() {
+		add("default")
+	} else {
+		add("postgres")
+		add("template1")
+	}
 	var errs []string
 	for _, maintenance := range candidates {
 		if err := ctx.Err(); err != nil {
@@ -65,7 +69,11 @@ func listDatabasesFrom(ctx context.Context, p config.Profile, maintenance string
 		return nil, err
 	}
 	defer release()
-	rows, err := sess.DB.Query(ctx, "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname")
+	query := "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname"
+	if sess.Engine != nil && sess.Engine.Name == "clickhouse" {
+		query = "SELECT name FROM system.databases WHERE name NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA') ORDER BY name"
+	}
+	rows, err := sess.DB.Query(ctx, query)
 	if err != nil {
 		return nil, apperrors.New(apperrors.KindDatabase, probe.Name, err.Error())
 	}

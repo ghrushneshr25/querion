@@ -80,7 +80,11 @@ func (s *SchemaService) ListTables(ctx context.Context, in ListTablesInput) (*Li
 	defer release()
 	schema := in.Schema
 	if schema == "" {
-		schema = sess.Engine.Dialect.DefaultSchema()
+		if profile.IsClickHouse() && profile.Connection.Database != "" {
+			schema = profile.Connection.Database
+		} else {
+			schema = sess.Engine.Dialect.DefaultSchema()
+		}
 	}
 	tables, err := sess.Engine.Dialect.ListTables(ctx, sess.DB, schema)
 	if err != nil {
@@ -136,7 +140,11 @@ func (s *SchemaService) DescribeTable(ctx context.Context, in DescribeTableInput
 	defer release()
 	schema := in.Schema
 	if schema == "" {
-		schema = sess.Engine.Dialect.DefaultSchema()
+		if profile.IsClickHouse() && profile.Connection.Database != "" {
+			schema = profile.Connection.Database
+		} else {
+			schema = sess.Engine.Dialect.DefaultSchema()
+		}
 	}
 	cols, err := sess.Engine.Dialect.DescribeTable(ctx, sess.DB, schema, in.Table)
 	if err != nil {
