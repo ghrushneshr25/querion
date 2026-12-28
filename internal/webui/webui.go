@@ -579,7 +579,11 @@ func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	res := control.TestResult{Name: p.Name, Draft: req.Profile != nil, LatencyMS: time.Since(start).Milliseconds()}
 	if s.control != nil {
-		out, err := s.control.Test(ctx, control.TestRequest{Name: p.Name, Draft: &p})
+		testReq := control.TestRequest{Name: p.Name}
+		if req.Profile != nil {
+			testReq.Draft = &p
+		}
+		out, err := s.control.Test(ctx, testReq)
 		if err != nil {
 			res.Error = err.Error()
 		} else {
