@@ -123,10 +123,50 @@ func (d *Daemon) handleApply(w http.ResponseWriter, r *http.Request) {
 	}
 	d.setReloadError(nil)
 	d.manager.SetStoreState(snap.State)
+	d.refreshOpenSearchProfiles(oldProfiles, snap.Config.Profiles)
 	diff, _ := compareProfiles(oldProfiles, snap.Config.Profiles)
 	writeJSON(w, http.StatusOK, control.ReloadApply{
 		Applied: true, Generation: gen, StoreRevision: snap.Revision, ContentHash: snap.ContentHash, Diff: diff,
 	})
+}
+
+// refreshOpenSearchProfiles evicts cached OpenSearch clients for profiles whose
+// configuration or credentials changed so subsequent operations reconnect with
+// the updated profile.
+func (d *Daemon) refreshOpenSearchProfiles(oldProfiles, newProfiles []config.Profile) {
+	if d.opensearch == nil {
+		return
+	}
+	for i := range oldProfiles {
+		oldP := &oldProfiles[i]
+		if !oldP.IsOpenSearch() {
+			continue
+		}
+		var newP *config.Profile
+		for j := range newProfiles {
+			candidate := &newProfiles[j]
+			if !candidate.IsOpenSearch() {
+				continue
+			}
+			if oldP.ID != "" && candidate.ID == oldP.ID {
+				newP = candidate
+				break
+			}
+			if oldP.ID == "" && candidate.Name == oldP.Name {
+				newP = candidate
+				break
+			}
+		}
+		if newP == nil {
+			d.opensearch.ForgetProfiles(oldP)
+			continue
+		}
+		oldFP, errOld := config.ProfileFingerprint(*oldP)
+		newFP, errNew := config.ProfileFingerprint(*newP)
+		if errOld != nil || errNew != nil || oldFP != newFP {
+			d.opensearch.ForgetProfiles(oldP, newP)
+		}
+	}
 }
 
 func (d *Daemon) handleTest(w http.ResponseWriter, r *http.Request) {

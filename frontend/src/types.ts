@@ -44,6 +44,46 @@ export interface AWSConfig {
   ssm_tunnel?: SSMTunnel;
 }
 
+export interface AWSProfile {
+  name: string;
+  access_key_id?: string;
+  has_secret_access_key: boolean;
+  has_session_token: boolean;
+  region?: string;
+  output?: string;
+  sts_regional_endpoints?: string;
+}
+
+export interface AWSProfileInput {
+  name?: string;
+  access_key_id?: string;
+  secret_access_key?: string;
+  session_token?: string;
+  region?: string;
+  output?: string;
+  sts_regional_endpoints?: string;
+  clear_session_token?: boolean;
+}
+
+export interface AWSProfileListResponse {
+  profiles?: AWSProfile[];
+  items?: AWSProfile[];
+}
+
+export interface AWSProfileResponse {
+  profile: AWSProfile;
+}
+
+export interface AWSProfileDeleteResponse {
+  deleted: boolean;
+  name: string;
+}
+
+export interface AWSProfileImportResponse {
+  profiles: AWSProfile[];
+  imported: number;
+}
+
 export interface Profile {
   id?: string;
   name: string;

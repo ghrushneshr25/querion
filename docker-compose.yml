@@ -16,6 +16,8 @@ services:
       # Still used for the daemon descriptor, Personal tokens, logs, and
       # optional store encryption keys.
       - querion-data:/home/querion/.querion
+      # Named AWS shared profiles managed from the dashboard AWS Profiles page.
+      - querion-aws:/home/querion/.aws
     depends_on:
       postgres:
         condition: service_healthy
@@ -40,4 +42,5 @@ services:
 
 volumes:
   querion-data:
+  querion-aws:
   postgres-data:

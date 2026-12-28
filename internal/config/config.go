@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/databahn/querion/internal/common/registry"
@@ -408,4 +409,49 @@ func (p *Profile) SecretsAWSProfile() string {
 		return p.AWS.Profile
 	}
 	return ""
+}
+
+// AWSProfileNames returns the named AWS profiles this connection profile
+// depends on. Profiles using the default AWS credential chain map to
+// "default".
+func (p *Profile) AWSProfileNames() []string {
+	if p == nil {
+		return nil
+	}
+	refs := map[string]struct{}{}
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			name = "default"
+		}
+		refs[name] = struct{}{}
+	}
+	usesAWS := false
+	if p.AWS != nil {
+		usesAWS = true
+		add(p.AWS.Profile)
+	}
+	if strings.TrimSpace(p.Credentials.Profile) != "" {
+		usesAWS = true
+		add(p.Credentials.Profile)
+	}
+	switch p.Credentials.Provider {
+	case "aws_secrets_manager", "aws_iam":
+		usesAWS = true
+	}
+	if p.IsOpenSearch() && strings.EqualFold(p.Connection.AuthType, AuthTypeSigV4) {
+		usesAWS = true
+	}
+	if !usesAWS {
+		return nil
+	}
+	if len(refs) == 0 {
+		add("")
+	}
+	out := make([]string, 0, len(refs))
+	for name := range refs {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
 }

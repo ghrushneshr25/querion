@@ -3,6 +3,7 @@ import { RequireAuth, RequireCapability } from "./auth/RequireAuth";
 import Layout from "./components/Layout";
 import AccessControlPage from "./pages/AccessControlPage";
 import ActivityPage from "./pages/ActivityPage";
+import AWSProfilesPage from "./pages/AWSProfilesPage";
 import ConnectionDetailPage from "./pages/ConnectionDetailPage";
 import ConnectionEditorPage from "./pages/ConnectionEditorPage";
 import ConnectionsPage from "./pages/ConnectionsPage";
@@ -28,6 +29,7 @@ export default function App() {
           <Route path="connections/new" element={<ConnectionEditorPage />} />
           <Route path="connections/:id" element={<ConnectionDetailPage />} />
           <Route path="connections/:id/edit" element={<ConnectionEditorPage />} />
+          <Route path="aws-profiles" element={<AWSProfilesPage />} />
           <Route path="activity" element={<ActivityPage />} />
           <Route path="activity/requests/:id" element={<RequestDetailPage />} />
           <Route path="activity/executions/:id" element={<ExecutionDetailPage />} />

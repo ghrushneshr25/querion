@@ -65,7 +65,7 @@ Optional environment overrides: `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASS
 
 ### Docker Compose quick start (Querion + SQLite)
 
-To run only Querion with the local SQLite store, use `docker-compose.sqlite.yml`. No PostgreSQL service is started; connection profiles live in the `querion-data` volume at `/home/querion/.querion/connections.db`.
+To run only Querion with the local SQLite store, use `docker-compose.sqlite.yml`. No PostgreSQL service is started; connection profiles live in the `querion-data` volume at `/home/querion/.querion/connections.db`. Both Compose files also mount the `querion-aws` volume at `/home/querion/.aws` so AWS shared profiles managed from the dashboard persist across container recreation.
 
 ```bash
 docker compose -f docker-compose.sqlite.yml up --build -d
@@ -315,6 +315,25 @@ On disk the store is a SQLite database with a `meta` table (schema version, encr
 - `max_rows` is a row cap. Read results also stop before a 12 MiB serialized-byte budget and set `truncated`.
 - When exactly one profile is configured, tools may omit `profile`.
 
+### Connection keepalive and automatic recovery
+
+The daemon pings each active database connection every 30 seconds to keep idle sessions and SSM port-forward tunnels alive. If a ping fails, an SSM tunnel exits, or a query reports a lost connection, the session is invalidated and re-established automatically in the background with exponential backoff (1 second up to 30 seconds) per attempt. The next request uses the recovered session; an in-flight request still returns its error and is never replayed automatically. New and changed profiles are picked up on the next keepalive pass, and retries stop when the profile is removed or the daemon shuts down.
+
+The daemon also watches the AWS shared profile files (`~/.aws/credentials` and `~/.aws/config`, or `AWS_SHARED_CREDENTIALS_FILE` / `AWS_CONFIG_FILE`) and the SSO token cache every 5 seconds. When a named AWS profile, its `sso-session`, or SSO token cache changes, database sessions and SSM tunnels that depend on that AWS profile are invalidated and reconnected automatically, and cached OpenSearch clients for affected profiles are refreshed. This covers credentials used by SSM tunnels, Secrets Manager, RDS IAM auth, and OpenSearch SigV4 without restarting the daemon.
+
+### Managing AWS profiles from the dashboard
+
+Personal edition includes an **AWS Profiles** page in the sidebar. It reads and writes the container's `~/.aws/credentials` and `~/.aws/config` files directly (`0600` file permissions, `0700` directory) and never returns secret access keys or session tokens in API responses. You can add or update a profile either with individual fields (profile name, access key ID, secret access key, optional session token, region, output, STS regional endpoints) or by pasting an AWS shared-credentials block:
+
+```ini
+[578673726487_NonProd-ViewOnlyAccess]
+aws_access_key_id=ASIA...
+aws_secret_access_key=...
+aws_session_token=...
+```
+
+The `[section]` name becomes the profile name; pasting a block for an existing profile updates it in place (a missing session token removes the old token). Multiple sections can be pasted at once. Editing and deleting profiles updates both files, and the daemon's AWS profile watcher refreshes dependent connections automatically. The dashboard API is `GET/POST /api/v1/aws/profiles`, `PUT/DELETE /api/v1/aws/profiles/{name}`, and `POST /api/v1/aws/profiles/import`.
+
 ### OpenSearch connections
 
 Set `connection.engine` to `opensearch` to add a first-class OpenSearch connection. OpenSearch profiles reuse the same `allow_writes` policy and credential redaction rules as PostgreSQL profiles:
@@ -433,7 +452,7 @@ The two-phase preview/apply path remains for external edits and manual recovery:
 1. Preview decrypts and validates the whole store, then returns the revision, content hash, and per-profile diff. Nothing is swapped.
 2. Apply requires both the preview revision and content hash. A stale value returns a conflict and keeps the last good generation.
 
-Profiles carry an immutable `id`; `name` is a unique mutable label. Renaming a profile does not change its identity, and the TUI keeps its selection on the same connection when another TUI renames it. Unchanged profiles keep their live sessions and resolved credentials; restart the daemon or change the profile to re-resolve `${ENV}` or Secrets Manager.
+Profiles carry an immutable `id`; `name` is a unique mutable label. Renaming a profile does not change its identity, and the TUI keeps its selection on the same connection when another TUI renames it. Unchanged profiles keep their live sessions and resolved credentials; updating a profile (including new credentials) closes its existing sessions and re-establishes them immediately with the new configuration, and OpenSearch clients cached for that profile are refreshed on the next operation.
 
 Queries lease their connection runtime instead of holding the manager lock for the whole query, so status, unrelated profiles, and reload preparation are not blocked by a slow query. Reload waits only for leases on changed or removed runtimes to drain before closing them; pools close before tunnels. The store schema is version 2; a version 1 store is rejected and must be recreated.
 
