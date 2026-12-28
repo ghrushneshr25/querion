@@ -9,7 +9,7 @@ Querion is a local PostgreSQL and OpenSearch connection manager and [Model Conte
 - PostgreSQL and/or OpenSearch reachable from your machine (OpenSearch 1.x/2.x, AWS OpenSearch Service, or AWS OpenSearch Serverless)
 - Local `0600` files under `~/.querion` for Personal daemon tokens, optional store encryption keys, and Personal password credentials (created on demand; no OS keychain is used)
 - A PostgreSQL 12+ database when using the optional Personal PostgreSQL store (`QUERION_PERSONAL_STORE_URL`) instead of local SQLite
-- For AWS-backed profiles: [AWS CLI v2](https://docs.aws.amazon.com/cli/), [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html), and named profiles in `~/.aws/credentials` / `~/.aws/config`
+- For AWS-backed profiles: named profiles in `~/.aws/credentials` / `~/.aws/config`; the Docker image bundles [AWS CLI v2](https://docs.aws.amazon.com/cli/) and the [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html), while local CLI/TUI runs need them installed on the host
 
 ## Install
 

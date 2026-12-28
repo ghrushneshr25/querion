@@ -41,7 +41,9 @@ LABEL org.opencontainers.image.title="Querion" \
       org.opencontainers.image.vendor="Querion"
 
 # ca-certificates is required for HTTPS targets (OpenSearch, AWS SigV4; etc).
-RUN apk add --no-cache ca-certificates \
+# AWS CLI v2 and the Session Manager plugin are runtime dependencies for AWS
+# SSM port-forward tunnels.
+RUN apk add --no-cache ca-certificates aws-cli aws-session-manager-plugin \
     && addgroup -S -g 10001 querion \
     && adduser -S -D -H -u 10001 -G querion -h /home/querion querion \
     && mkdir -p /home/querion/.querion /home/querion/.aws \
