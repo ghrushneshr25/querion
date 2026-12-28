@@ -780,22 +780,43 @@ func (m *Manager) connectProfile(ctx context.Context, name string, cfg *config.C
 		return nil, nil, nil, apperrors.New(apperrors.KindValidation, name, err.Error())
 	}
 
-	connectCtx, cancel := context.WithCancel(ctx)
-	stopLink := context.AfterFunc(m.lifeCtx, cancel)
+	// connectCtx covers only the initial authentication and database
+	// connection attempt. The tunnel itself must outlive this function (and
+	// the request that triggered it), so it gets a separate context tied to
+	// the manager lifecycle and is stopped by runtime teardown/manager Close.
+	connectCtx, cancelConnect := context.WithCancel(ctx)
+	stopConnectLink := context.AfterFunc(m.lifeCtx, cancelConnect)
 	defer func() {
-		stopLink()
-		cancel()
+		stopConnectLink()
+		cancelConnect()
 	}()
 
-	transport, err := registry.OpenTransport(connectCtx, p.TransportSpec(), m.tunnel)
+	tunnelCtx, cancelTunnel := context.WithCancel(m.lifeCtx)
+	stopTunnelOnRequest := context.AfterFunc(ctx, cancelTunnel)
+	transport, err := registry.OpenTransport(tunnelCtx, p.TransportSpec(), m.tunnel)
 	if err != nil {
+		stopTunnelOnRequest()
+		cancelTunnel()
 		return nil, nil, nil, apperrors.New(apperrors.KindTunnel, name, err.Error())
 	}
-	stop := transport.Stop
-	fail := func(err error) (*Session, func() error, <-chan struct{}, error) {
-		if stop != nil {
-			_ = stop()
+	if !stopTunnelOnRequest() && ctx.Err() != nil {
+		// The caller canceled while the tunnel was opening.
+		cancelTunnel()
+		if transport.Stop != nil {
+			_ = transport.Stop()
 		}
+		return nil, nil, nil, ctx.Err()
+	}
+	transportStop := transport.Stop
+	stop := func() error {
+		cancelTunnel()
+		if transportStop != nil {
+			return transportStop()
+		}
+		return nil
+	}
+	fail := func(err error) (*Session, func() error, <-chan struct{}, error) {
+		_ = stop()
 		return nil, nil, nil, err
 	}
 
