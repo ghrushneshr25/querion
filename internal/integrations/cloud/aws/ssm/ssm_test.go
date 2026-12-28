@@ -126,6 +126,16 @@ func TestReadinessTimeout(t *testing.T) {
 	}
 }
 
+func TestParseSessionID(t *testing.T) {
+	out := "Starting session with SessionId: grathod@databahn.ai-abc123\nPort 54321 opened for sessionId grathod@databahn.ai-abc123.\n"
+	if got := parseSessionID(out); got != "grathod@databahn.ai-abc123" {
+		t.Fatalf("parseSessionID = %q", got)
+	}
+	if got := parseSessionID("Starting session...\nWaiting for connections...\n"); got != "" {
+		t.Fatalf("parseSessionID without id = %q", got)
+	}
+}
+
 func TestProcessOutput(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	if got := processOutput(&stdout, &stderr); !strings.Contains(got, "no output") {

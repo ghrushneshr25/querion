@@ -12,3 +12,7 @@ func killProcessTree(cmd *exec.Cmd) error {
 	}
 	return cmd.Process.Kill()
 }
+
+func terminateProcessTree(cmd *exec.Cmd) error {
+	return killProcessTree(cmd)
+}

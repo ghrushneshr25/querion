@@ -72,8 +72,10 @@ func (AWSCLI) StartWatch(ctx context.Context, p registry.TunnelProfile) (int, fu
 
 	cmd := exec.CommandContext(ctx, "aws", args...)
 	configureProcess(cmd)
-	cmd.WaitDelay = 2 * time.Second
-	cmd.Cancel = func() error { return killProcessTree(cmd) }
+	cmd.WaitDelay = 5 * time.Second
+	// Ask the AWS CLI/plugin to shut down cleanly so it can close the SSM
+	// session instead of leaving it active until the service idle timeout.
+	cmd.Cancel = func() error { return terminateProcessTree(cmd) }
 	var stdout, stderr syncBuffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -96,13 +98,23 @@ func (AWSCLI) StartWatch(ctx context.Context, p registry.TunnelProfile) (int, fu
 		stopOnce.Do(func() {
 			select {
 			case <-wait.done:
-				return
 			default:
+				_ = terminateProcessTree(cmd)
+				select {
+				case <-wait.done:
+				case <-time.After(3 * time.Second):
+					_ = killProcessTree(cmd)
+					select {
+					case <-wait.done:
+					case <-time.After(2 * time.Second):
+					}
+				}
 			}
-			_ = killProcessTree(cmd)
-			select {
-			case <-wait.done:
-			case <-time.After(5 * time.Second):
+			// Killing the local CLI/plugin does not close the SSM session on
+			// the service side; terminate it explicitly so repeated tests do
+			// not accumulate stale Active sessions.
+			if sessionID := parseSessionID(stdout.String() + "\n" + stderr.String()); sessionID != "" {
+				terminateSession(sessionID, p.AWSProfile, p.AWSRegion)
 			}
 		})
 		return nil
@@ -193,6 +205,37 @@ func waitForListen(ctx context.Context, port int, timeout time.Duration, stdout,
 		return err
 	}
 	return fmt.Errorf("timeout waiting for SSM forward on port %d after %s: %s", port, timeout.Round(time.Second), processOutput(stdout, stderr))
+}
+
+func parseSessionID(output string) string {
+	const marker = "SessionId:"
+	for _, line := range strings.Split(output, "\n") {
+		idx := strings.Index(line, marker)
+		if idx < 0 {
+			continue
+		}
+		fields := strings.Fields(strings.TrimSpace(line[idx+len(marker):]))
+		if len(fields) > 0 {
+			return fields[0]
+		}
+	}
+	return ""
+}
+
+func terminateSession(sessionID, profile, region string) {
+	if sessionID == "" {
+		return
+	}
+	args := []string{"ssm", "terminate-session", "--session-id", sessionID}
+	if profile != "" {
+		args = append(args, "--profile", profile)
+	}
+	if region != "" {
+		args = append(args, "--region", region)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(ctx, "aws", args...).Run()
 }
 
 func processOutput(stdout, stderr interface{ String() string }) string {

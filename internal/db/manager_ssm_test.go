@@ -159,6 +159,21 @@ func TestSSMTunnelContextOutlivesConnectionAttempt(t *testing.T) {
 	}
 }
 
+func TestSSMSavedTestReusesExistingSession(t *testing.T) {
+	registerFake()
+	run := &watchRunner{port: 15434}
+	m := NewManagerFromConfig(ssmFakeConfig("one"), nil, run)
+	defer m.Close()
+	for i := 0; i < 3; i++ {
+		if err := m.Test(context.Background(), "fake"); err != nil {
+			t.Fatalf("test %d: %v", i, err)
+		}
+	}
+	if calls, _ := run.snapshot(); calls != 1 {
+		t.Fatalf("tunnel starts for repeated saved-profile tests = %d, want 1", calls)
+	}
+}
+
 func TestSSMSingleFlightAndAutomaticRestart(t *testing.T) {
 	registerFake()
 	run := &watchRunner{}
