@@ -182,7 +182,7 @@ docker run --rm -i \
 ## Image details
 
 - **Architectures:** `linux/amd64`, `linux/arm64`
-- **Base runtime:** Alpine Linux with `ca-certificates`
+- **Base runtime:** Alpine Linux with `ca-certificates`, AWS CLI v2, and the Session Manager plugin for SSM port-forward tunnels
 - **User:** non-root UID `10001`
 - **Exposed port:** `8080`
 - **Persistent volumes:** `/home/querion/.querion` (state) and `/home/querion/.aws` (dashboard-managed AWS shared profiles)
