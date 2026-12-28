@@ -50,6 +50,15 @@ RUN apk add --no-cache ca-certificates aws-cli aws-session-manager-plugin \
     && chmod 700 /home/querion/.querion /home/querion/.aws \
     && chown -R querion:querion /home/querion
 
+# Trust the embedded Amazon RDS regional CA bundle by default so connections
+# that leave "CA source / bundle" at "system" verify RDS certificates over
+# direct or SSM-tunneled endpoints. Alpine's update-ca-certificates requires
+# one certificate per file, so split the multi-cert bundle.
+COPY internal/certs/aws-rds-global-bundle.pem /tmp/aws-rds-global-bundle.pem
+RUN awk '/-----BEGIN CERTIFICATE-----/{n++} n{print > ("/usr/local/share/ca-certificates/aws-rds-" sprintf("%03d", n) ".crt")}' /tmp/aws-rds-global-bundle.pem \
+    && update-ca-certificates \
+    && rm -f /tmp/aws-rds-global-bundle.pem
+
 COPY --from=backend /out/querion /usr/local/bin/querion
 
 ENV HOME=/home/querion \
