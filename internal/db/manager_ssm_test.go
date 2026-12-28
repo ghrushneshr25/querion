@@ -73,6 +73,92 @@ func ssmFakeConfig(dbname string) *config.Config {
 	return cfg
 }
 
+type contextWatchRunner struct {
+	mu    sync.Mutex
+	ctx   context.Context
+	stops int
+	done  chan struct{}
+}
+
+func (r *contextWatchRunner) Start(ctx context.Context, p registry.TunnelProfile) (int, func() error, error) {
+	port, stop, _, err := r.StartWatch(ctx, p)
+	return port, stop, err
+}
+
+func (r *contextWatchRunner) StartWatch(ctx context.Context, _ registry.TunnelProfile) (int, func() error, <-chan struct{}, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ctx = ctx
+	r.done = make(chan struct{})
+	stop := func() error {
+		r.mu.Lock()
+		r.stops++
+		r.mu.Unlock()
+		return nil
+	}
+	return 15433, stop, r.done, nil
+}
+
+func (r *contextWatchRunner) context() context.Context {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.ctx
+}
+
+func (r *contextWatchRunner) stopCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stops
+}
+
+func TestSSMTunnelContextOutlivesConnectionAttempt(t *testing.T) {
+	registerFake()
+	run := &contextWatchRunner{}
+	m := NewManagerFromConfig(ssmFakeConfig("one"), nil, run)
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	sess, release, err := m.Acquire(reqCtx, "fake")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess == nil {
+		t.Fatal("nil session")
+	}
+	release()
+	runCtx := run.context()
+	select {
+	case <-runCtx.Done():
+		t.Fatal("tunnel context canceled when connect attempt returned")
+	default:
+	}
+
+	// Finishing or canceling the request that established the session must
+	// not tear down the long-lived SSM tunnel.
+	cancelReq()
+	select {
+	case <-runCtx.Done():
+		t.Fatal("tunnel context canceled when request context ended")
+	default:
+	}
+	if _, release2, err := m.Acquire(context.Background(), "fake"); err != nil {
+		t.Fatal(err)
+	} else {
+		release2()
+	}
+
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-runCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("tunnel context not canceled after manager close")
+	}
+	if got := run.stopCount(); got == 0 {
+		t.Fatal("tunnel stop was not called during manager close")
+	}
+}
+
 func TestSSMSingleFlightAndAutomaticRestart(t *testing.T) {
 	registerFake()
 	run := &watchRunner{}
