@@ -7,4 +7,5 @@ export * from "./roles";
 export * from "./platform";
 export * from "./opensearch";
 export * from "./integrations";
+export * from "./awsProfiles";
 export type * from "../types";

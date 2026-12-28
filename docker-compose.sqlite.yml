@@ -13,7 +13,9 @@ services:
       QUERION_PERSONAL_STORE_URL: ""
     volumes:
       - querion-data:/home/querion/.querion
+      - querion-aws:/home/querion/.aws
     restart: unless-stopped
 
 volumes:
   querion-data:
+  querion-aws:

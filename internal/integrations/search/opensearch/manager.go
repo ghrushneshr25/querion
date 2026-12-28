@@ -18,6 +18,7 @@ import (
 	"github.com/ghrushneshr25/querion/internal/common/capabilities"
 	commonmodels "github.com/ghrushneshr25/querion/internal/common/models"
 	"github.com/ghrushneshr25/querion/internal/config"
+	awsprofiles "github.com/ghrushneshr25/querion/internal/integrations/cloud/aws/profiles"
 	"github.com/ghrushneshr25/querion/internal/platform"
 	"github.com/ghrushneshr25/querion/internal/store"
 )
@@ -44,6 +45,9 @@ type Manager struct {
 	clients    map[string]*cachedClient
 	caps       map[string]capabilityCache
 	localAudit *audit.MemoryPersister
+	awsStarted bool
+	awsCancel  context.CancelFunc
+	awsWG      sync.WaitGroup
 }
 
 func NewManager(st store.ConfigStore) *Manager {
@@ -60,6 +64,10 @@ func (m *Manager) Close() {
 		return
 	}
 	m.mu.Lock()
+	if m.awsCancel != nil {
+		m.awsCancel()
+		m.awsCancel = nil
+	}
 	clients := m.clients
 	m.clients = map[string]*cachedClient{}
 	m.caps = map[string]capabilityCache{}
@@ -68,6 +76,126 @@ func (m *Manager) Close() {
 		if c != nil && c.client != nil {
 			c.client.close()
 		}
+	}
+	m.awsWG.Wait()
+}
+
+func (m *Manager) startAWSProfileWatcherLocked() {
+	if m.awsStarted {
+		return
+	}
+	m.awsStarted = true
+	ctx, cancel := context.WithCancel(context.Background())
+	m.awsCancel = cancel
+	prev, err := awsprofiles.Read()
+	m.awsWG.Add(1)
+	go func() {
+		defer m.awsWG.Done()
+		m.monitorAWSProfiles(ctx, prev, err == nil)
+	}()
+}
+
+func (m *Manager) monitorAWSProfiles(ctx context.Context, prev awsprofiles.Snapshot, havePrev bool) {
+	ticker := time.NewTicker(awsprofiles.DefaultPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cur, err := awsprofiles.Read()
+			if err != nil {
+				continue
+			}
+			if !havePrev {
+				prev = cur
+				havePrev = true
+				continue
+			}
+			changed := cur.ChangedProfiles(prev)
+			prev = cur
+			if len(changed) > 0 {
+				m.RefreshAWSProfiles(changed)
+			}
+		}
+	}
+}
+
+// RefreshAWSProfiles evicts cached OpenSearch clients for profiles that depend
+// on one of the changed named AWS profiles.
+func (m *Manager) RefreshAWSProfiles(awsProfiles []string) []string {
+	if m == nil || len(awsProfiles) == 0 {
+		return nil
+	}
+	changed := make(map[string]struct{}, len(awsProfiles))
+	for _, name := range awsProfiles {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			name = "default"
+		}
+		changed[name] = struct{}{}
+	}
+	m.mu.Lock()
+	var matched []config.Profile
+	for _, cached := range m.clients {
+		if cached == nil || cached.client == nil {
+			continue
+		}
+		p := cached.client.profile
+		match := false
+		for _, name := range p.AWSProfileNames() {
+			if _, ok := changed[name]; ok {
+				match = true
+				break
+			}
+		}
+		if match {
+			matched = append(matched, p)
+		}
+	}
+	m.mu.Unlock()
+	if len(matched) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(matched))
+	ptrs := make([]*config.Profile, len(matched))
+	for i := range matched {
+		ptrs[i] = &matched[i]
+		names = append(names, matched[i].Name)
+	}
+	m.ForgetProfiles(ptrs...)
+	return names
+}
+
+// ForgetProfiles closes and removes cached clients and capability data for the
+// given profiles so the next operation reconnects using updated settings or
+// credentials.
+func (m *Manager) ForgetProfiles(profiles ...*config.Profile) {
+	if m == nil {
+		return
+	}
+	keys := map[string]struct{}{}
+	for _, p := range profiles {
+		if p == nil {
+			continue
+		}
+		keys[profileKey(p)] = struct{}{}
+	}
+	if len(keys) == 0 {
+		return
+	}
+	var closes []*client
+	m.mu.Lock()
+	for key := range keys {
+		if cached := m.clients[key]; cached != nil && cached.client != nil {
+			closes = append(closes, cached.client)
+		}
+		delete(m.clients, key)
+		delete(m.caps, key)
+	}
+	m.mu.Unlock()
+	for _, c := range closes {
+		c.close()
 	}
 }
 
@@ -149,6 +277,9 @@ func (m *Manager) clientFor(profile *config.Profile) (*client, error) {
 	m.mu.Lock()
 	old := m.clients[key]
 	m.clients[key] = &cachedClient{client: c, fingerprint: fp}
+	if len(profile.AWSProfileNames()) > 0 {
+		m.startAWSProfileWatcherLocked()
+	}
 	m.mu.Unlock()
 	if old != nil && old.client != c {
 		old.client.close()

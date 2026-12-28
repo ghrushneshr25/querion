@@ -17,6 +17,7 @@ function Icon({ name }: { name: string }) {
     access:
       "M16 19v-1.5a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4V19M9.5 9.5a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM17 8a3 3 0 0 1 0 6M21 19v-1.5a4 4 0 0 0-3-3.8",
     settings: "M4 7h10M18 7h2M4 17h2M10 17h10M14 5v4M8 15v4",
+    aws: "M15.5 8.5a3.5 3.5 0 1 1-3.3 4.7H9.5l-1 1h1.5v1.5H8v1.5H5.5l-2-2v-1.5l4-4h4.7a3.5 3.5 0 0 1 3.3-1.2Z",
     logout: "M15 12H4m0 0 3-3m-3 3 3 3M10 4h7a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-7",
   };
   return (
@@ -38,6 +39,7 @@ function titleFor(pathname: string): string {
     "/": "Overview",
     "/connections": "Connections",
     "/connections/new": "New connection",
+    "/aws-profiles": "AWS Profiles",
     "/activity": "Activity Explorer",
     "/query-history": "Query History",
     "/roles": "Roles & Scopes",
@@ -135,6 +137,12 @@ export default function Layout() {
             <span>Connections</span>
             <span className="nav-count">{entries.length}</span>
           </NavLink>
+          {isPersonal ? (
+            <NavLink to="/aws-profiles" className={navClass}>
+              <Icon name="aws" />
+              <span>AWS Profiles</span>
+            </NavLink>
+          ) : null}
           {!isPersonal ? (
             <>
               <NavLink to="/activity" className={navClass}>

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -69,6 +70,36 @@ func TestProfileFingerprintIgnoresID(t *testing.T) {
 	}
 	if fa != fb {
 		t.Fatalf("id changed the fingerprint: %q != %q", fa, fb)
+	}
+}
+
+func TestAWSProfileNames(t *testing.T) {
+	base := Profile{Name: "db", Connection: Connection{Database: "db"}, Credentials: Credentials{Provider: "inline"}}
+	if got := base.AWSProfileNames(); len(got) != 0 {
+		t.Fatalf("inline profile AWS names = %v, want none", got)
+	}
+	ssm := base
+	ssm.AWS = &AWSConfig{Profile: "prod"}
+	if got, want := ssm.AWSProfileNames(), []string{"prod"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("SSM profile AWS names = %v, want %v", got, want)
+	}
+	secret := base
+	secret.Credentials = Credentials{Provider: "aws_secrets_manager", Profile: "secrets"}
+	if got, want := secret.AWSProfileNames(), []string{"secrets"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("Secrets Manager AWS names = %v, want %v", got, want)
+	}
+	iamDefault := base
+	iamDefault.Credentials = Credentials{Provider: "aws_iam"}
+	if got, want := iamDefault.AWSProfileNames(), []string{"default"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("default IAM AWS names = %v, want %v", got, want)
+	}
+	osProfile := Profile{
+		Name:        "os",
+		Connection:  Connection{Engine: EngineOpenSearch, AuthType: AuthTypeSigV4},
+		Credentials: Credentials{Provider: "inline", Profile: "os-aws"},
+	}
+	if got, want := osProfile.AWSProfileNames(), []string{"os-aws"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("OpenSearch SigV4 AWS names = %v, want %v", got, want)
 	}
 }
 

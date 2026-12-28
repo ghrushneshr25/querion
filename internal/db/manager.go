@@ -4,10 +4,12 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"time"
 
 	apperrors "github.com/ghrushneshr25/querion/internal/common/errors"
 	"github.com/ghrushneshr25/querion/internal/common/registry"
 	"github.com/ghrushneshr25/querion/internal/config"
+	awsprofiles "github.com/ghrushneshr25/querion/internal/integrations/cloud/aws/profiles"
 	"github.com/ghrushneshr25/querion/internal/integrations/cloud/aws/secrets"
 )
 
@@ -20,6 +22,54 @@ type Manager struct {
 	closed     bool
 	lifeCtx    context.Context
 	cancel     context.CancelFunc
+	keepalive  keepaliveOptions
+	bgWG       sync.WaitGroup
+}
+
+type keepaliveOptions struct {
+	interval           time.Duration
+	pingTimeout        time.Duration
+	reconnectMin       time.Duration
+	reconnectMax       time.Duration
+	attemptTimeout     time.Duration
+	awsProfileInterval time.Duration
+}
+
+func defaultKeepaliveOptions() keepaliveOptions {
+	return keepaliveOptions{
+		interval:           30 * time.Second,
+		pingTimeout:        10 * time.Second,
+		reconnectMin:       time.Second,
+		reconnectMax:       30 * time.Second,
+		attemptTimeout:     2 * time.Minute,
+		awsProfileInterval: awsprofiles.DefaultPollInterval,
+	}
+}
+
+func (o keepaliveOptions) normalized() keepaliveOptions {
+	def := defaultKeepaliveOptions()
+	if o.interval <= 0 {
+		o.interval = def.interval
+	}
+	if o.pingTimeout <= 0 {
+		o.pingTimeout = def.pingTimeout
+	}
+	if o.reconnectMin <= 0 {
+		o.reconnectMin = def.reconnectMin
+	}
+	if o.reconnectMax <= 0 {
+		o.reconnectMax = def.reconnectMax
+	}
+	if o.attemptTimeout <= 0 {
+		o.attemptTimeout = def.attemptTimeout
+	}
+	if o.awsProfileInterval <= 0 {
+		o.awsProfileInterval = def.awsProfileInterval
+	}
+	if o.reconnectMax < o.reconnectMin {
+		o.reconnectMax = o.reconnectMin
+	}
+	return o
 }
 
 type snapshot struct {
@@ -42,10 +92,29 @@ type runtime struct {
 	drained      chan struct{}
 	stale        bool
 	staleDone    chan struct{}
+	ctx          context.Context
+	cancel       context.CancelFunc
+	wake         chan struct{}
 	closeOnce    sync.Once
 }
 
-func newRuntime() *runtime { return &runtime{} }
+func newRuntime(parent context.Context) *runtime {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	return &runtime{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1)}
+}
+
+func (rt *runtime) wakeMonitor() {
+	if rt == nil || rt.wake == nil {
+		return
+	}
+	select {
+	case rt.wake <- struct{}{}:
+	default:
+	}
+}
 
 func (rt *runtime) releaseLease() {
 	rt.mu.Lock()
@@ -116,6 +185,9 @@ func (rt *runtime) retire() {
 
 func (rt *runtime) close() {
 	rt.closeOnce.Do(func() {
+		if rt.cancel != nil {
+			rt.cancel()
+		}
 		rt.mu.Lock()
 		sess := rt.session
 		stop := rt.tunnelStop
@@ -147,26 +219,256 @@ func NewManagerFromConfig(cfg *config.Config, sec *secrets.Resolver, run registr
 }
 
 func newManager(ctx context.Context, cfg *config.Config, sec *secrets.Resolver, run registry.TunnelRunner) *Manager {
+	return newManagerWithOptions(ctx, cfg, sec, run, defaultKeepaliveOptions())
+}
+
+func newManagerWithOptions(ctx context.Context, cfg *config.Config, sec *secrets.Resolver, run registry.TunnelRunner, opts keepaliveOptions) *Manager {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	lifeCtx, cancel := context.WithCancel(ctx)
 	m := &Manager{
-		secrets: sec,
-		tunnel:  run,
-		lifeCtx: lifeCtx,
-		cancel:  cancel,
+		secrets:   sec,
+		tunnel:    run,
+		lifeCtx:   lifeCtx,
+		cancel:    cancel,
+		keepalive: opts.normalized(),
 	}
 	if m.secrets == nil {
 		m.secrets = secrets.NewResolver(nil)
 	}
 	rts := make(map[string]*runtime, len(cfg.Profiles))
 	for _, p := range cfg.Profiles {
-		rts[runtimeKey(p)] = newRuntime()
+		rts[runtimeKey(p)] = newRuntime(lifeCtx)
 	}
 	m.snapshot = &snapshot{cfg: cfg, runtimes: rts, generation: 1}
 	m.storeState = "ready"
+	for _, rt := range rts {
+		m.startRuntimeMonitor(rt)
+	}
+	prevAWS, prevAWSOK := awsprofiles.Read()
+	m.bgWG.Add(1)
+	go func() {
+		defer m.bgWG.Done()
+		m.monitorAWSProfiles(prevAWS, prevAWSOK == nil)
+	}()
 	return m
+}
+
+func (m *Manager) monitorAWSProfiles(prev awsprofiles.Snapshot, havePrev bool) {
+	ticker := time.NewTicker(m.keepalive.awsProfileInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.lifeCtx.Done():
+			return
+		case <-ticker.C:
+			cur, err := awsprofiles.Read()
+			if err != nil {
+				continue
+			}
+			if !havePrev {
+				prev = cur
+				havePrev = true
+				continue
+			}
+			changed := cur.ChangedProfiles(prev)
+			prev = cur
+			if len(changed) > 0 {
+				m.RefreshAWSProfiles(changed)
+			}
+		}
+	}
+}
+
+func profileDependsOnAWSProfile(p *config.Profile, awsProfiles map[string]struct{}) bool {
+	for _, name := range p.AWSProfileNames() {
+		if _, ok := awsProfiles[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// RefreshAWSProfiles invalidates and reconnects active database sessions whose
+// connection profile depends on one of the changed named AWS profiles.
+func (m *Manager) RefreshAWSProfiles(awsProfiles []string) []string {
+	if len(awsProfiles) == 0 {
+		return nil
+	}
+	changed := make(map[string]struct{}, len(awsProfiles))
+	for _, name := range awsProfiles {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			name = "default"
+		}
+		changed[name] = struct{}{}
+	}
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return nil
+	}
+	snap := m.snapshot
+	m.mu.RUnlock()
+
+	var refreshed []string
+	seen := map[*runtime]bool{}
+	for i := range snap.cfg.Profiles {
+		p := &snap.cfg.Profiles[i]
+		if p.IsOpenSearch() || !profileDependsOnAWSProfile(p, changed) {
+			continue
+		}
+		rt := snap.runtimes[runtimeKey(*p)]
+		if rt == nil || seen[rt] {
+			continue
+		}
+		seen[rt] = true
+		rt.mu.Lock()
+		retired := rt.retired
+		sess := rt.session
+		rt.mu.Unlock()
+		if retired {
+			continue
+		}
+		if sess != nil {
+			m.invalidateSession(rt, sess)
+		} else {
+			rt.wakeMonitor()
+		}
+		refreshed = append(refreshed, p.Name)
+	}
+	return refreshed
+}
+
+func (m *Manager) startRuntimeMonitor(rt *runtime) {
+	if rt == nil {
+		return
+	}
+	m.bgWG.Add(1)
+	go func() {
+		defer m.bgWG.Done()
+		m.monitorRuntime(rt)
+	}()
+}
+
+// monitorRuntime keeps one database runtime alive: it pings the active session
+// every keepalive interval and reacts to invalidations (tunnel exits, query
+// connection errors) by reconnecting.
+func (m *Manager) monitorRuntime(rt *runtime) {
+	ticker := time.NewTicker(m.keepalive.interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-rt.ctx.Done():
+			return
+		case <-rt.wake:
+			m.reconnectRuntime(rt)
+		case <-ticker.C:
+			m.maintainRuntime(rt)
+		}
+	}
+}
+
+func (m *Manager) maintainRuntime(rt *runtime) {
+	if rt == nil || rt.ctx.Err() != nil {
+		return
+	}
+	rt.mu.Lock()
+	if rt.retired || rt.initializing {
+		rt.mu.Unlock()
+		return
+	}
+	sess := rt.session
+	stale := rt.stale
+	rt.mu.Unlock()
+
+	if sess != nil && !stale {
+		pingCtx, cancel := context.WithTimeout(rt.ctx, m.keepalive.pingTimeout)
+		err := sess.DB.Ping(pingCtx)
+		cancel()
+		if err == nil {
+			return
+		}
+		if rt.ctx.Err() != nil {
+			return
+		}
+		m.invalidateSession(rt, sess)
+	}
+	m.reconnectRuntime(rt)
+}
+
+func (m *Manager) runtimeProfileName(rt *runtime) (string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.closed || m.snapshot == nil {
+		return "", false
+	}
+	for i := range m.snapshot.cfg.Profiles {
+		p := &m.snapshot.cfg.Profiles[i]
+		if p.IsOpenSearch() {
+			continue
+		}
+		if m.snapshot.runtimes[runtimeKey(*p)] == rt {
+			return p.Name, true
+		}
+	}
+	return "", false
+}
+
+func (m *Manager) runtimeHasUsableSession(rt *runtime) bool {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return !rt.retired && rt.session != nil && !rt.stale
+}
+
+// reconnectRuntime tries to establish a usable session for rt until it
+// succeeds, the runtime is retired, or the manager closes.
+func (m *Manager) reconnectRuntime(rt *runtime) {
+	if rt == nil || rt.ctx.Err() != nil {
+		return
+	}
+	name, ok := m.runtimeProfileName(rt)
+	if !ok {
+		return
+	}
+	delay := m.keepalive.reconnectMin
+	for {
+		if rt.ctx.Err() != nil {
+			return
+		}
+		if m.runtimeHasUsableSession(rt) {
+			return
+		}
+		attemptCtx, cancel := context.WithTimeout(rt.ctx, m.keepalive.attemptTimeout)
+		_, release, err := m.Acquire(attemptCtx, name)
+		cancel()
+		if err == nil {
+			if release != nil {
+				release()
+			}
+			return
+		}
+		if rt.ctx.Err() != nil {
+			return
+		}
+		if _, ok := m.runtimeProfileName(rt); !ok {
+			return
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-rt.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		if delay < m.keepalive.reconnectMax {
+			delay *= 2
+			if delay > m.keepalive.reconnectMax {
+				delay = m.keepalive.reconnectMax
+			}
+		}
+	}
 }
 
 // SetStoreState records the store state reported by the daemon.
@@ -382,6 +684,7 @@ func (m *Manager) Acquire(ctx context.Context, name string) (*Session, func(), e
 			if drained != nil {
 				close(drained)
 			}
+			rt.wakeMonitor()
 			return nil, nil, err
 		}
 		rt.mu.Unlock()
@@ -447,12 +750,14 @@ func (m *Manager) invalidateSession(rt *runtime, sess *Session) {
 		if staleWait != nil {
 			close(staleWait)
 		}
+		rt.wakeMonitor()
 		return
 	}
 	if rt.staleDone == nil {
 		rt.staleDone = make(chan struct{})
 	}
 	rt.mu.Unlock()
+	rt.wakeMonitor()
 }
 
 // Session is a convenience for tests and callers that do not consume rows.
@@ -589,30 +894,52 @@ func (m *Manager) Reload(cfg *config.Config) (int, error) {
 		m.mu.RUnlock()
 
 		newRuntimes := make(map[string]*runtime, len(cfg.Profiles))
+		var freshRuntimes, refreshRuntimes []*runtime
 		for _, p := range cfg.Profiles {
 			key := runtimeKey(p)
+			_, existed := old.runtimes[key]
 			if oldRt, ok := old.runtimes[key]; ok {
 				if oldP, ok := profileByRuntimeKey(old.cfg, key); ok && sameProfile(*oldP, p) {
 					newRuntimes[key] = oldRt
 					continue
 				}
 			}
-			newRuntimes[key] = newRuntime()
+			rt := newRuntime(m.lifeCtx)
+			newRuntimes[key] = rt
+			freshRuntimes = append(freshRuntimes, rt)
+			if existed {
+				// Reconnect changed profiles immediately (for example after
+				// credentials were updated) instead of waiting for the next
+				// query or keepalive tick.
+				refreshRuntimes = append(refreshRuntimes, rt)
+			}
 		}
 
 		m.mu.Lock()
 		if m.closed {
 			m.mu.Unlock()
+			for _, rt := range freshRuntimes {
+				rt.cancel()
+			}
 			return 0, apperrors.New(apperrors.KindDatabase, "", "manager is closed")
 		}
 		if m.snapshot != old {
 			m.mu.Unlock()
+			for _, rt := range freshRuntimes {
+				rt.cancel()
+			}
 			continue
 		}
 		gen := old.generation + 1
 		m.snapshot = &snapshot{cfg: cfg, runtimes: newRuntimes, generation: gen}
+		for _, rt := range freshRuntimes {
+			m.startRuntimeMonitor(rt)
+		}
 		m.mu.Unlock()
 
+		for _, rt := range refreshRuntimes {
+			rt.wakeMonitor()
+		}
 		for name, rt := range old.runtimes {
 			if newRuntimes[name] != rt {
 				rt.retire()
@@ -710,6 +1037,7 @@ func (m *Manager) Close() error {
 	for _, rt := range old.runtimes {
 		rt.retire()
 	}
+	m.bgWG.Wait()
 	return nil
 }
 

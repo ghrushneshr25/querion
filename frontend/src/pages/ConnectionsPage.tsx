@@ -109,7 +109,7 @@ export default function ConnectionsPage() {
     <section className="page">
       <div className="page-intro">
         <div>
-          <h2>Connection profiles</h2>
+          <h2>Profiles</h2>
           <p>
             {entries.length} accessible · store {storeState} ·{" "}
             {state?.daemon.ok ? "daemon online" : "daemon offline"}

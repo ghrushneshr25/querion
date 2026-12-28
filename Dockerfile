@@ -44,7 +44,8 @@ LABEL org.opencontainers.image.title="Querion" \
 RUN apk add --no-cache ca-certificates \
     && addgroup -S -g 10001 querion \
     && adduser -S -D -H -u 10001 -G querion -h /home/querion querion \
-    && mkdir -p /home/querion/.querion \
+    && mkdir -p /home/querion/.querion /home/querion/.aws \
+    && chmod 700 /home/querion/.querion /home/querion/.aws \
     && chown -R querion:querion /home/querion
 
 COPY --from=backend /out/querion /usr/local/bin/querion
