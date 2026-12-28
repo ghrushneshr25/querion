@@ -7,7 +7,8 @@ import {
   type ReactNode,
 } from "react";
 import { useNavigate } from "react-router-dom";
-import { APIError, errorMessage, getIntegrations } from "../api";
+import { APIError, errorMessage, getIntegrations, listAWSProfiles } from "../api";
+import { useAuth } from "../auth/AuthContext";
 import { useApp } from "../context";
 import type {
   FieldSchema,
@@ -153,11 +154,16 @@ function CheckboxField({
   );
 }
 
+function isAWSProfileField(field: FieldSchema): boolean {
+  return field.key === "credentials.profile" || field.key === "aws.profile";
+}
+
 function DynamicField({
   field,
   profile,
   secrets,
   hasStoredSecret,
+  awsProfileOptions,
   onValueChange,
   onSecretChange,
 }: {
@@ -165,6 +171,7 @@ function DynamicField({
   profile: Profile;
   secrets: SecretState;
   hasStoredSecret: boolean;
+  awsProfileOptions: string[] | null;
   onValueChange: (field: FieldSchema, value: unknown) => void;
   onSecretChange: (key: string, patch: { envRef?: string; raw?: string }) => void;
 }) {
@@ -209,6 +216,38 @@ function DynamicField({
   }
 
   const value = displayValue(profile, field);
+  if (isAWSProfileField(field) && awsProfileOptions) {
+    const current = String(value);
+    const known = awsProfileOptions.includes(current);
+    const help = awsProfileOptions.length === 0
+      ? [field.help, "No AWS profiles found in ~/.aws. Add one on the AWS Profiles page."]
+          .filter(Boolean)
+          .join(" ")
+      : field.help;
+    return (
+      <SelectField
+        label={field.label}
+        value={current}
+        help={help}
+        required={required}
+        onChange={(next) => onValueChange(field, next)}
+      >
+        <option value="">
+          {required
+            ? "Select an AWS profile…"
+            : "Default AWS credential chain (none)"}
+        </option>
+        {awsProfileOptions.map((name) => (
+          <option key={name} value={name}>
+            {name}
+          </option>
+        ))}
+        {current && !known ? (
+          <option value={current}>{current} (not found in ~/.aws)</option>
+        ) : null}
+      </SelectField>
+    );
+  }
   switch (field.type) {
     case "number":
       return (
@@ -269,11 +308,13 @@ function DynamicField({
 
 export default function ConnectionForm({ existing }: { existing?: ProfileEntry }) {
   const { save, testDraft, notify, state } = useApp();
+  const { isPersonal } = useAuth();
   const navigate = useNavigate();
   const activeRef = useRef(true);
   const existingRef = useRef(existing);
   const baselineRevision = useRef(state?.store.revision ?? "");
   const [catalog, setCatalog] = useState<IntegrationDefinition[]>([]);
+  const [awsProfileNames, setAwsProfileNames] = useState<string[]>([]);
   const [integrationId, setIntegrationId] = useState("");
   const [profile, setProfile] = useState<Profile | null>(null);
   const [secrets, setSecrets] = useState<SecretState>({});
@@ -332,9 +373,26 @@ export default function ConnectionForm({ existing }: { existing?: ProfileEntry }
     }
   }, []);
 
+  const loadAWSProfiles = useCallback(async () => {
+    if (!isPersonal) {
+      setAwsProfileNames([]);
+      return;
+    }
+    try {
+      const profiles = await listAWSProfiles();
+      setAwsProfileNames(profiles.map((profile) => profile.name).sort());
+    } catch {
+      setAwsProfileNames([]);
+    }
+  }, [isPersonal]);
+
   useEffect(() => {
     void loadSchemas();
   }, [loadSchemas]);
+
+  useEffect(() => {
+    void loadAWSProfiles();
+  }, [loadAWSProfiles]);
 
   const integration = catalog.find((item) => item.id === integrationId);
   const hasStoredSecret = Boolean(existingRef.current?.has_inline_secret);
@@ -499,7 +557,14 @@ export default function ConnectionForm({ existing }: { existing?: ProfileEntry }
           {schemaError || "Connection field definitions are unavailable."}
         </div>
         <div className="row-actions">
-          <button className="button" type="button" onClick={() => void loadSchemas()}>
+          <button
+            className="button"
+            type="button"
+            onClick={() => {
+              void loadSchemas();
+              void loadAWSProfiles();
+            }}
+          >
             Retry
           </button>
         </div>
@@ -586,6 +651,7 @@ export default function ConnectionForm({ existing }: { existing?: ProfileEntry }
                         profile={profile}
                         secrets={secrets}
                         hasStoredSecret={hasStoredSecret}
+                        awsProfileOptions={isPersonal ? awsProfileNames : null}
                         onValueChange={updateField}
                         onSecretChange={updateSecret}
                       />
