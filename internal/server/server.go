@@ -143,10 +143,30 @@ func New(opts Options) (*Daemon, error) {
 	var activityStore *activitylog.Store
 	if opts.Platform == nil {
 		var activityErr error
-		activityStore, activityErr = activitylog.Open(filepath.Join(qdir, "activity.json"))
+		if dsn := store.PersonalStoreURL(); dsn != "" {
+			openCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			activityStore, activityErr = activitylog.OpenPostgres(openCtx, dsn)
+			cancel()
+		} else {
+			activityStore, activityErr = activitylog.Open(filepath.Join(qdir, "activity.db"))
+		}
 		if activityErr != nil {
 			book.Error("activity", activityErr)
-			activityStore, _ = activitylog.Open("")
+			activityStore, activityErr = activitylog.Open(filepath.Join(qdir, "activity.db"))
+			if activityErr != nil {
+				book.Error("activity", activityErr)
+				activityStore = nil
+			}
+		}
+		if activityStore != nil {
+			legacy := filepath.Join(qdir, "activity.json")
+			if _, statErr := os.Stat(legacy); statErr == nil {
+				if err := activityStore.ImportLegacyJSON(legacy); err != nil {
+					book.Error("activity", err)
+				} else {
+					_ = os.Rename(legacy, legacy+".migrated")
+				}
+			}
 		}
 	}
 	if opts.Version == "" {
@@ -409,6 +429,9 @@ func (d *Daemon) Stop() error {
 		d.removeOwnDescriptor()
 		if d.lock != nil {
 			d.lock.release()
+		}
+		if d.activity != nil {
+			_ = d.activity.Close()
 		}
 		_ = d.book.Close()
 	})

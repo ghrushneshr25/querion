@@ -87,7 +87,7 @@ func (a *App) AppendAudit(ctx context.Context, ev AuditEvent) error {
 		 instance_id, source_ip, user_agent, client_fingerprint, request_id, execution_id, connection_id, metadata,
 		 audit_schema_version, event_version, correlation_id, integration_category, integration_type, provider,
 		 connection_name, operation_id, operation_name, operation_category, resource, action, error_code,
-		 error_message, authorization, extended)
+		 error_message, "authorization", extended)
 		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULLIF($12,'')::inet,$13,$14,$15,$16,NULLIF($17,''),$18,
 		 $19,$20,NULLIF($21,''),NULLIF($22,''),NULLIF($23,''),NULLIF($24,''),NULLIF($25,''),NULLIF($26,''),
 		 NULLIF($27,''),NULLIF($28,''),NULLIF($29,''),NULLIF($30,''),NULLIF($31,''),NULLIF($32,''),$33,$34)`,
@@ -571,7 +571,7 @@ func (a *App) ListAudit(ctx context.Context, f RequestFilter) (Page[AuditEvent],
 		COALESCE(integration_category,''), COALESCE(integration_type,''), COALESCE(provider,''),
 		COALESCE(connection_name,''), COALESCE(operation_id,''), COALESCE(operation_name,''),
 		COALESCE(operation_category,''), COALESCE(resource,''), COALESCE(action,''), COALESCE(error_code,''),
-		COALESCE(error_message,''), COALESCE(authorization,'{}'::jsonb), COALESCE(extended,'{}'::jsonb)
+		COALESCE(error_message,''), COALESCE("authorization",'{}'::jsonb), COALESCE(extended,'{}'::jsonb)
 		FROM audit_events WHERE %s ORDER BY timestamp DESC, event_id DESC LIMIT $%d`, strings.Join(where, " AND "), len(args))
 	rows, err := a.S.Pool.Query(ctx, q, args...)
 	if err != nil {

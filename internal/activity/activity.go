@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -48,10 +47,10 @@ type fileData struct {
 	Audits     []platform.AuditEvent      `json:"audits"`
 }
 
-// Store is a file-backed activity log for Personal edition.
+// Store is a database-backed activity log for Personal edition.
 type Store struct {
 	mu              sync.Mutex
-	path            string
+	backend         backend
 	instance        uuid.UUID
 	queryTextMode   platform.QueryTextMode
 	slowThresholdMS int
@@ -66,35 +65,105 @@ const (
 	maxAudits     = 5000
 )
 
-// Open loads the Personal activity log from path (creating it on first write).
-func Open(path string) (*Store, error) {
+func newStore(b backend) (*Store, error) {
+	if b == nil {
+		b = memoryBackend{}
+	}
 	s := &Store{
-		path:            path,
+		backend:         b,
 		instance:        uuid.New(),
 		queryTextMode:   platform.QueryTextFull,
 		slowThresholdMS: 1000,
 	}
-	if path == "" {
-		return s, nil
-	}
-	raw, err := os.ReadFile(path)
+	data, err := b.Load()
 	if err != nil {
-		if os.IsNotExist(err) {
-			return s, nil
-		}
 		return nil, err
 	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		return s, nil
+	s.requests = append(s.requests, data.Requests...)
+	s.executions = append(s.executions, data.Executions...)
+	s.audits = append(s.audits, data.Audits...)
+	return s, nil
+}
+
+// Open opens the SQLite-backed Personal activity database at path. An empty
+// path creates an in-memory store (used by tests).
+func Open(path string) (*Store, error) {
+	if path == "" {
+		return newStore(memoryBackend{})
+	}
+	b, err := openSQLiteBackend(path)
+	if err != nil {
+		return nil, err
+	}
+	s, err := newStore(b)
+	if err != nil {
+		_ = b.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// OpenPostgres opens the PostgreSQL-backed Personal activity store.
+func OpenPostgres(ctx context.Context, dsn string) (*Store, error) {
+	b, err := openPostgresBackend(ctx, dsn)
+	if err != nil {
+		return nil, err
+	}
+	s, err := newStore(b)
+	if err != nil {
+		_ = b.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Close releases the underlying database connection.
+func (s *Store) Close() error {
+	if s == nil || s.backend == nil {
+		return nil
+	}
+	return s.backend.Close()
+}
+
+// ImportLegacyJSON migrates activity records from the old JSON file when the
+// database is still empty.
+func (s *Store) ImportLegacyJSON(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
 	}
 	var data fileData
 	if err := json.Unmarshal(raw, &data); err != nil {
-		return nil, fmt.Errorf("parse activity log: %w", err)
+		return fmt.Errorf("parse legacy activity log: %w", err)
 	}
-	s.requests = data.Requests
-	s.executions = data.Executions
-	s.audits = data.Audits
-	return s, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.requests)+len(s.executions)+len(s.audits) > 0 {
+		return nil
+	}
+	s.requests = append(s.requests, data.Requests...)
+	s.executions = append(s.executions, data.Executions...)
+	s.audits = append(s.audits, data.Audits...)
+	s.trimLocked()
+	for i := range s.executions {
+		if err := s.backend.UpsertRequest(s.requestsForExecutionLocked(&s.executions[i])); err != nil {
+			return err
+		}
+		if err := s.backend.UpsertExecution(s.executions[i]); err != nil {
+			return err
+		}
+	}
+	for i := range s.requests {
+		if err := s.backend.UpsertRequest(s.requests[i]); err != nil {
+			return err
+		}
+	}
+	for i := range s.audits {
+		if err := s.backend.UpsertAudit(s.audits[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // SetQueryTextMode updates the query text capture mode.
@@ -125,45 +194,74 @@ func (s *Store) SlowQueryThresholdMS() int {
 	return s.slowThresholdMS
 }
 
-func (s *Store) saveLocked() {
-	if s.path == "" {
-		return
+func (s *Store) trimLocked() {
+	if excess := len(s.requests) - maxRequests; excess > 0 {
+		for i := 0; i < excess; i++ {
+			_ = s.backend.DeleteRequest(s.requests[i].RequestID.String())
+		}
+		s.requests = append([]platform.RequestRecord(nil), s.requests[excess:]...)
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
-		return
+	if excess := len(s.executions) - maxExecutions; excess > 0 {
+		for i := 0; i < excess; i++ {
+			_ = s.backend.DeleteExecution(s.executions[i].ExecutionID.String())
+		}
+		s.executions = append([]platform.ExecutionRecord(nil), s.executions[excess:]...)
 	}
-	data, err := json.Marshal(fileData{Requests: s.requests, Executions: s.executions, Audits: s.audits})
-	if err != nil {
-		return
+	if excess := len(s.audits) - maxAudits; excess > 0 {
+		for i := 0; i < excess; i++ {
+			_ = s.backend.DeleteAudit(s.audits[i].EventID.String())
+		}
+		s.audits = append([]platform.AuditEvent(nil), s.audits[excess:]...)
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(s.path), ".activity-*")
-	if err != nil {
-		return
-	}
-	name := tmp.Name()
-	_ = tmp.Chmod(0600)
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(name)
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(name)
-		return
-	}
-	_ = os.Rename(name, s.path)
 }
 
-func (s *Store) trimLocked() {
-	if len(s.requests) > maxRequests {
-		s.requests = append([]platform.RequestRecord(nil), s.requests[len(s.requests)-maxRequests:]...)
+// ensureRequestLocked guarantees the execution's request_id satisfies the
+// shared requests foreign key when no matching request row exists.
+func (s *Store) ensureRequestLocked(requestID uuid.UUID, protocol string, actor platform.Actor, now time.Time) (platform.RequestRecord, bool, error) {
+	if requestID == uuid.Nil {
+		requestID = uuid.New()
 	}
-	if len(s.executions) > maxExecutions {
-		s.executions = append([]platform.ExecutionRecord(nil), s.executions[len(s.executions)-maxExecutions:]...)
+	for i := range s.requests {
+		if s.requests[i].RequestID == requestID {
+			return platform.RequestRecord{}, false, nil
+		}
 	}
-	if len(s.audits) > maxAudits {
-		s.audits = append([]platform.AuditEvent(nil), s.audits[len(s.audits)-maxAudits:]...)
+	actorType := string(actor.Type)
+	if actorType != "user" && actorType != "service_account" {
+		actorType = "service_account"
 	}
+	rec := platform.RequestRecord{
+		RequestID: requestID, StartedAt: now, Protocol: protocol, Operation: "mcp",
+		ActorType: actorType, Subject: actor.Subject, ClientID: actor.ClientID,
+		InstanceID: s.instance, Status: "success", CompletedAt: &now,
+	}
+	zero := int64(0)
+	rec.DurationMS = &zero
+	s.requests = append(s.requests, rec)
+	s.trimLocked()
+	return rec, true, s.backend.UpsertRequest(rec)
+}
+
+func (s *Store) requestsForExecutionLocked(e *platform.ExecutionRecord) platform.RequestRecord {
+	for i := range s.requests {
+		if s.requests[i].RequestID == e.RequestID {
+			return s.requests[i]
+		}
+	}
+	now := e.StartedAt
+	actorType := e.ActorType
+	if actorType == "" {
+		actorType = "service_account"
+	}
+	rec := platform.RequestRecord{
+		RequestID: e.RequestID, StartedAt: now, Protocol: e.Protocol, Operation: "mcp",
+		ActorType: actorType, Subject: e.Subject, ClientID: e.ClientID,
+		InstanceID: s.instance, Status: "success", CompletedAt: &now,
+	}
+	zero := int64(0)
+	rec.DurationMS = &zero
+	s.requests = append(s.requests, rec)
+	return rec
 }
 
 // StartRequest records an in-progress request.
@@ -172,14 +270,17 @@ func (s *Store) StartRequest(_ context.Context, protocol, operation, endpoint st
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
 	id := uuid.New()
-	s.requests = append(s.requests, platform.RequestRecord{
+	rec := platform.RequestRecord{
 		RequestID: id, StartedAt: now, Protocol: protocol, Operation: operation,
 		Endpoint: endpoint, ActorType: "anonymous", ClientID: meta.ClientID,
 		InstanceID: s.instance, SourceIP: meta.SourceIP, UserAgent: meta.UserAgent,
 		Status: "in_progress",
-	})
+	}
+	s.requests = append(s.requests, rec)
 	s.trimLocked()
-	s.saveLocked()
+	if err := s.backend.UpsertRequest(rec); err != nil {
+		return id, err
+	}
 	return id, nil
 }
 
@@ -212,6 +313,9 @@ func (s *Store) FinishRequest(_ context.Context, id uuid.UUID, actor platform.Ac
 		}
 		r.ActorType = string(at)
 		if status != "" {
+			if status == "timeout" {
+				status = "cancelled"
+			}
 			r.Status = status
 		}
 		if httpStatus > 0 {
@@ -223,8 +327,8 @@ func (s *Store) FinishRequest(_ context.Context, id uuid.UUID, actor platform.Ac
 		}
 		r.ErrorCode = errorCode
 		r.ErrorDetails = errorDetails
-		s.saveLocked()
-		return nil
+		rec := *r
+		return s.backend.UpsertRequest(rec)
 	}
 	return nil
 }
@@ -243,15 +347,25 @@ func (s *Store) StartExecution(_ context.Context, actor platform.Actor, requestI
 	if actorType != "user" && actorType != "service_account" {
 		actorType = "service_account"
 	}
-	s.executions = append(s.executions, platform.ExecutionRecord{
-		ExecutionID: id, RequestID: requestID, StartedAt: time.Now().UTC(), Protocol: protocol,
+	now := time.Now().UTC()
+	if requestID == uuid.Nil {
+		requestID = uuid.New()
+	}
+	if _, _, err := s.ensureRequestLocked(requestID, protocol, actor, now); err != nil {
+		return uuid.Nil, err
+	}
+	rec := platform.ExecutionRecord{
+		ExecutionID: id, RequestID: requestID, StartedAt: now, Protocol: protocol,
 		ActorType: actorType, Subject: actor.Subject, ClientID: actor.ClientID, InstanceID: s.instance,
 		ConnectionID: connectionID, ConnectionName: connectionName, DatabaseName: databaseName,
 		OperationType: operationType, QueryText: text, QueryFingerprint: fp, FingerprintVersion: 1,
 		RedactionApplied: applied, Status: "running",
-	})
+	}
+	s.executions = append(s.executions, rec)
 	s.trimLocked()
-	s.saveLocked()
+	if err := s.backend.UpsertExecution(rec); err != nil {
+		return id, err
+	}
 	return id, nil
 }
 
@@ -285,8 +399,8 @@ func (s *Store) FinishExecution(_ context.Context, id uuid.UUID, fin platform.Ex
 		if len(fin.Metadata) > 0 {
 			e.Metadata = append(json.RawMessage(nil), fin.Metadata...)
 		}
-		s.saveLocked()
-		return nil
+		rec := *e
+		return s.backend.UpsertExecution(rec)
 	}
 	return nil
 }
@@ -307,15 +421,24 @@ func (s *Store) RecordDeniedExecution(_ context.Context, actor platform.Actor, r
 	if actorType != "user" && actorType != "service_account" {
 		actorType = "service_account"
 	}
-	s.executions = append(s.executions, platform.ExecutionRecord{
+	if requestID == uuid.Nil {
+		requestID = uuid.New()
+	}
+	if _, _, err := s.ensureRequestLocked(requestID, protocol, actor, now); err != nil {
+		return uuid.Nil, err
+	}
+	rec := platform.ExecutionRecord{
 		ExecutionID: id, RequestID: requestID, StartedAt: now, CompletedAt: &now, DurationMS: &zero,
 		Protocol: protocol, ActorType: actorType, Subject: actor.Subject, ClientID: actor.ClientID,
 		InstanceID: s.instance, ConnectionID: connectionID, ConnectionName: connectionName,
 		OperationType: operationType, QueryText: text, QueryFingerprint: fp, FingerprintVersion: 1,
 		RedactionApplied: applied, Status: "denied", ErrorCode: errorCode, ErrorDetails: errorDetails,
-	})
+	}
+	s.executions = append(s.executions, rec)
 	s.trimLocked()
-	s.saveLocked()
+	if err := s.backend.UpsertExecution(rec); err != nil {
+		return id, err
+	}
 	return id, nil
 }
 
@@ -343,8 +466,7 @@ func (s *Store) AppendAudit(_ context.Context, ev platform.AuditEvent) error {
 	}
 	s.audits = append(s.audits, ev)
 	s.trimLocked()
-	s.saveLocked()
-	return nil
+	return s.backend.UpsertAudit(ev)
 }
 
 func normalizeFilter(f platform.RequestFilter) platform.RequestFilter {
