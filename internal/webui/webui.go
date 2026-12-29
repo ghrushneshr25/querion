@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	activitylog "github.com/ghrushneshr25/querion/internal/activity"
 	"github.com/ghrushneshr25/querion/internal/config"
 	"github.com/ghrushneshr25/querion/internal/control"
 	"github.com/ghrushneshr25/querion/internal/db"
@@ -24,8 +25,9 @@ import (
 )
 
 type Server struct {
-	store   store.ConfigStore
-	control *control.Client
+	store    store.ConfigStore
+	control  *control.Client
+	activity *activitylog.Store
 
 	mu         sync.Mutex
 	loginToken string
@@ -98,6 +100,19 @@ func (s *Server) SetControlToken(token string) {
 // IsPersonal reports whether the dashboard is running in Personal edition mode.
 func (s *Server) IsPersonal() bool { return s.personalMode }
 
+// SetActivity attaches the Personal activity store used by the activity APIs.
+func (s *Server) SetActivity(act *activitylog.Store) {
+	s.activity = act
+	if act == nil {
+		return
+	}
+	s.mu.Lock()
+	st := s.personalSettings
+	s.mu.Unlock()
+	act.SetQueryTextMode(st.QueryTextMode)
+	act.SetSlowQueryThresholdMS(st.SlowQueryThresholdMS)
+}
+
 // SetPort configures the port used by the host guard. It is retained for
 // callers that only need the port; SetAddress also records the bind host.
 func (s *Server) SetPort(port string) { s.port = port }
@@ -132,11 +147,11 @@ func (s *Server) Register(mux *http.ServeMux) {
 		mux.Handle("/api/v1/auth/session", wrap(s.requireSession(s.handlePersonalSession)))
 		mux.Handle("/api/v1/activity/overview", wrap(s.requireSession(s.handlePersonalOverview)))
 		mux.Handle("/api/v1/activity/retention", wrap(s.requireSession(s.handlePersonalRetention)))
-		mux.Handle("/api/v1/activity/requests", wrap(s.requireSession(s.handlePersonalEmptyPage)))
-		mux.Handle("/api/v1/activity/requests/", wrap(s.requireSession(s.handlePersonalNotFound)))
-		mux.Handle("/api/v1/activity/executions", wrap(s.requireSession(s.handlePersonalEmptyPage)))
-		mux.Handle("/api/v1/activity/executions/", wrap(s.requireSession(s.handlePersonalNotFound)))
-		mux.Handle("/api/v1/activity/audit", wrap(s.requireSession(s.handlePersonalEmptyPage)))
+		mux.Handle("/api/v1/activity/requests", wrap(s.requireSession(s.handlePersonalActivityRequests)))
+		mux.Handle("/api/v1/activity/requests/", wrap(s.requireSession(s.handlePersonalActivityRequestDetail)))
+		mux.Handle("/api/v1/activity/executions", wrap(s.requireSession(s.handlePersonalActivityExecutions)))
+		mux.Handle("/api/v1/activity/executions/", wrap(s.requireSession(s.handlePersonalActivityExecutionDetail)))
+		mux.Handle("/api/v1/activity/audit", wrap(s.requireSession(s.handlePersonalActivityAudit)))
 		mux.Handle("/api/v1/platform/status", wrap(s.requireSession(s.handlePersonalStatus)))
 		mux.Handle("/api/v1/platform/settings", wrap(s.requireSession(s.handlePersonalSettings)))
 		mux.Handle("/api/v1/roles", wrap(s.requireSession(s.handlePersonalRoles)))

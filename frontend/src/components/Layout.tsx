@@ -143,16 +143,16 @@ export default function Layout() {
               <span>AWS Profiles</span>
             </NavLink>
           ) : null}
+          <NavLink to="/activity" className={navClass}>
+            <Icon name="activity" />
+            <span>Activity</span>
+          </NavLink>
+          <NavLink to="/query-history" className={navClass}>
+            <Icon name="history" />
+            <span>Query History</span>
+          </NavLink>
           {!isPersonal ? (
             <>
-              <NavLink to="/activity" className={navClass}>
-                <Icon name="activity" />
-                <span>Activity</span>
-              </NavLink>
-              <NavLink to="/query-history" className={navClass}>
-                <Icon name="history" />
-                <span>Query History</span>
-              </NavLink>
               <NavLink to="/roles" className={navClass}>
                 <Icon name="roles" />
                 <span>Roles &amp; Scopes</span>
