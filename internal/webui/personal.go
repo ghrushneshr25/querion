@@ -23,7 +23,7 @@ type personalSettings struct {
 func defaultPersonalSettings() personalSettings {
 	return personalSettings{
 		DefaultRetentionDays: 180, SlowQueryThresholdMS: 1000,
-		QueryTextMode: "disabled", AuditFailurePolicy: "fail_closed", SessionTTLSeconds: 43200,
+		QueryTextMode: "full", AuditFailurePolicy: "fail_closed", SessionTTLSeconds: 43200,
 	}
 }
 
@@ -194,23 +194,6 @@ func (s *Server) handlePersonalSession(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handlePersonalOverview(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
-		return
-	}
-	total := 0
-	if snap, err := s.store.Load(); err == nil && snap.Config != nil {
-		total = len(snap.Config.Profiles)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"total_connections": total, "healthy_connections": 0, "unhealthy_connections": 0, "unknown_connections": total,
-		"total_requests": 0, "failed_requests": 0, "denied_operations": 0,
-		"total_executions": 0, "failed_executions": 0, "slow_queries": 0,
-		"active_users": 1, "active_service_accounts": 0, "recent_activity": []any{},
-	})
-}
-
 func (s *Server) handlePersonalRetention(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	st := s.personalSettings
@@ -229,10 +212,6 @@ func (s *Server) handlePersonalRetention(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"default_retention_days": st.DefaultRetentionDays, "overrides": map[string]int{}, "connections": []any{},
 	})
-}
-
-func (s *Server) handlePersonalEmptyPage(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"items": []any{}, "next_cursor": ""})
 }
 
 func (s *Server) handlePersonalNotFound(w http.ResponseWriter, r *http.Request) {
@@ -283,6 +262,10 @@ func (s *Server) handlePersonalSettings(w http.ResponseWriter, r *http.Request) 
 	s.mu.Lock()
 	st := s.personalSettings
 	s.mu.Unlock()
+	if s.activity != nil {
+		s.activity.SetQueryTextMode(st.QueryTextMode)
+		s.activity.SetSlowQueryThresholdMS(st.SlowQueryThresholdMS)
+	}
 	writeJSON(w, http.StatusOK, st)
 }
 

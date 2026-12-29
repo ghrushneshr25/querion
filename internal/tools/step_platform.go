@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/databahn/querion/internal/activity"
 	apperrors "github.com/databahn/querion/internal/common/errors"
 	"github.com/databahn/querion/internal/config"
 	"github.com/databahn/querion/internal/db"
@@ -16,6 +17,7 @@ import (
 
 type platformExec struct {
 	app     *platform.App
+	rec     activity.Recorder
 	actor   platform.Actor
 	execID  uuid.UUID
 	started bool
@@ -127,9 +129,38 @@ func prepareToolProfile(ctx context.Context, manager *db.Manager, requested stri
 func authorizeAndStart(ctx context.Context, connectionID, connectionName, database, opType, sql string, capability platform.Capability, allowWrites bool) (*platformExec, error) {
 	app, actor, ok := platformFromContext(ctx)
 	if !ok {
-		return nil, nil
+		rec, hasRec := activity.FromContext(ctx)
+		if !hasRec {
+			return nil, nil
+		}
+		personalActor, hasActor := platform.ActorFromContext(ctx)
+		if !hasActor || personalActor.Type == "" || personalActor.Type == platform.ActorAnonymous {
+			personalActor = platform.Actor{
+				Type: platform.ActorUser, Subject: "personal", Username: "local",
+				DisplayName: "Personal user", ClientID: "local",
+				Roles: []string{"admin"}, Scopes: map[string]bool{"*": true}, AuthMethod: "personal",
+			}
+		}
+		actor = personalActor
+		pe := &platformExec{rec: rec, actor: actor}
+		reqID, hasReq := platform.RequestIDFromContext(ctx)
+		if !hasReq {
+			reqID = uuid.New()
+		}
+		protocol := platform.ProtocolFromContext(ctx)
+		if protocol == "" {
+			protocol = "mcp"
+		}
+		id, err := rec.StartExecution(ctx, actor, reqID, protocol, connectionID, connectionName, database, opType, sql)
+		if err != nil {
+			platform.MarkRequestOutcome(ctx, "failure", "audit_unavailable", err.Error())
+			return pe, apperrors.New(apperrors.KindDatabase, connectionName, "audit persistence unavailable: "+err.Error())
+		}
+		pe.execID = id
+		pe.started = true
+		return pe, nil
 	}
-	pe := &platformExec{app: app, actor: actor}
+	pe := &platformExec{app: app, rec: app, actor: actor}
 	reqID, hasReq := platform.RequestIDFromContext(ctx)
 	if err := app.AuthorizeConnection(ctx, actor, capability, connectionID, allowWrites); err != nil {
 		platform.MarkRequestOutcome(ctx, "denied", "forbidden", err.Error())
@@ -158,16 +189,16 @@ func authorizeAndStart(ctx context.Context, connectionID, connectionName, databa
 }
 
 func recordPolicyDenied(ctx context.Context, pe *platformExec, connectionID, connectionName, opType, sql string, err error) {
-	if pe == nil {
+	if pe == nil || pe.rec == nil {
 		return
 	}
 	platform.MarkRequestOutcome(ctx, "denied", "policy_denied", err.Error())
 	if pe.started {
 		pe.finish(ctx, "denied", nil, nil, "policy_denied", err.Error())
 	} else if reqID, hasReq := platform.RequestIDFromContext(ctx); hasReq {
-		_, _ = pe.app.RecordDeniedExecution(ctx, pe.actor, reqID, "mcp", connectionID, connectionName, opType, sql, "policy", err.Error())
+		_, _ = pe.rec.RecordDeniedExecution(ctx, pe.actor, reqID, "mcp", connectionID, connectionName, opType, sql, "policy", err.Error())
 	}
-	_ = pe.app.AppendAudit(ctx, platform.AuditEvent{EventType: "authorization", Operation: opType, Status: "denied", Protocol: "mcp",
+	_ = pe.rec.AppendAudit(ctx, platform.AuditEvent{EventType: "authorization", Operation: opType, Status: "denied", Protocol: "mcp",
 		ActorType: string(pe.actor.Type), Subject: pe.actor.Subject, ClientID: pe.actor.ClientID, ConnectionID: connectionID,
 		Metadata: json.RawMessage(`{"error":` + mustQuote(err.Error()) + `}`)})
 }
@@ -184,12 +215,12 @@ func execFailureStatus(ctx context.Context) string {
 }
 
 func (pe *platformExec) finish(ctx context.Context, status string, rows *int64, affected *int64, errorCode, errorDetails string) {
-	if pe == nil || pe.app == nil || !pe.started || pe.execID == uuid.Nil {
+	if pe == nil || pe.rec == nil || !pe.started || pe.execID == uuid.Nil {
 		return
 	}
 	fctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	_ = pe.app.FinishExecution(fctx, pe.execID, platform.ExecutionFinish{
+	_ = pe.rec.FinishExecution(fctx, pe.execID, platform.ExecutionFinish{
 		Status: status, RowsReturned: rows, RowsAffected: affected,
 		ErrorCode: errorCode, ErrorDetails: errorDetails,
 		TimedOut: status == "timeout", Cancelled: status == "cancelled",

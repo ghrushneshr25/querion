@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	activitylog "github.com/databahn/querion/internal/activity"
 	"github.com/databahn/querion/internal/common/registry"
 	"github.com/databahn/querion/internal/config"
 	"github.com/databahn/querion/internal/control"
@@ -80,6 +81,7 @@ type Daemon struct {
 	server         *http.Server
 	listener       net.Listener
 	ui             *webui.Server
+	activity       *activitylog.Store
 	lock           *startLock
 	descriptorPath string
 	logger         *log.Logger
@@ -138,6 +140,15 @@ func New(opts Options) (*Daemon, error) {
 			storeClose()
 		}
 	}()
+	var activityStore *activitylog.Store
+	if opts.Platform == nil {
+		var activityErr error
+		activityStore, activityErr = activitylog.Open(filepath.Join(qdir, "activity.json"))
+		if activityErr != nil {
+			book.Error("activity", activityErr)
+			activityStore, _ = activitylog.Open("")
+		}
+	}
 	if opts.Version == "" {
 		opts.Version = version.Version
 	}
@@ -247,6 +258,7 @@ func New(opts Options) (*Daemon, error) {
 		descriptorPath: filepath.Join(qdir, "server.json"),
 		logger:         opts.Logger,
 		book:           book,
+		activity:       activityStore,
 		storeClose:     storeClose,
 		secrets:        opts.Secrets,
 		tunnel:         opts.Tunnel,
@@ -275,6 +287,7 @@ func New(opts Options) (*Daemon, error) {
 					return nil, err
 				}
 			}
+			uiSrv.SetActivity(activityStore)
 			uiSrv.SetAddress(d.host, fmt.Sprint(port))
 			d.ui = uiSrv
 		}
@@ -423,7 +436,11 @@ func (d *Daemon) buildHandler() http.Handler {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", d.hostGuard(d.handleHealth))
-	mux.Handle("/mcp", d.protect(d.verifier(true), stream))
+	mcpHandler := http.Handler(stream)
+	if d.platform == nil && d.activity != nil {
+		mcpHandler = d.personalActivityMiddleware("mcp", mcpHandler)
+	}
+	mux.Handle("/mcp", d.protect(d.verifier(true), mcpHandler))
 	mux.Handle("/status", d.protect(d.verifier(false), http.HandlerFunc(d.handleStatus)))
 	mux.Handle("/reload/preview", d.protect(d.verifier(false), http.HandlerFunc(d.handlePreview)))
 	mux.Handle("/reload", d.protect(d.verifier(false), http.HandlerFunc(d.handleApply)))

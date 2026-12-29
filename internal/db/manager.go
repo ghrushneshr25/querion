@@ -997,14 +997,11 @@ func (m *Manager) CloseProfile(name string) error {
 
 // Test opens a temporary session for a profile and pings it.
 func (m *Manager) Test(ctx context.Context, name string) error {
-	// Reuse the manager's maintained session for saved profiles so repeated
-	// tests do not open a fresh SSM tunnel/session each time.
-	sess, release, err := m.Acquire(ctx, name)
-	if err != nil {
-		return err
+	p, ok := m.Profile(name)
+	if !ok {
+		return apperrors.New(apperrors.KindUnknownProfile, name, unknownProfileMessage(profileNames(m.snapshotConfig())))
 	}
-	defer release()
-	return sess.DB.Ping(ctx)
+	return TestProfile(ctx, *p, m.secrets, m.tunnel)
 }
 
 func (m *Manager) snapshotConfig() *config.Config {
