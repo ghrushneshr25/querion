@@ -32,6 +32,9 @@ func ListDatabases(ctx context.Context, p config.Profile, sec *secrets.Resolver,
 	}
 	if p.IsClickHouse() {
 		add("default")
+	} else if p.IsMySQL() {
+		add("mysql")
+		add("information_schema")
 	} else {
 		add("postgres")
 		add("template1")
@@ -70,8 +73,13 @@ func listDatabasesFrom(ctx context.Context, p config.Profile, maintenance string
 	}
 	defer release()
 	query := "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate ORDER BY datname"
-	if sess.Engine != nil && sess.Engine.Name == "clickhouse" {
-		query = "SELECT name FROM system.databases WHERE name NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA') ORDER BY name"
+	if sess.Engine != nil {
+		switch sess.Engine.Name {
+		case "clickhouse":
+			query = "SELECT name FROM system.databases WHERE name NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA') ORDER BY name"
+		case "mysql":
+			query = "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('information_schema', 'performance_schema', 'mysql', 'sys') ORDER BY schema_name"
+		}
 	}
 	rows, err := sess.DB.Query(ctx, query)
 	if err != nil {

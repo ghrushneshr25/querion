@@ -33,12 +33,12 @@ func NewServer(manager *db.Manager, openSearchManagers ...*opensearch.Manager) *
 
 	addTool(server, &sdkmcp.Tool{
 		Name:        "list_schemas",
-		Description: "List schemas or databases visible to the connection profile (read-only catalog access). Supports PostgreSQL and ClickHouse profiles.",
+		Description: "List schemas or databases visible to the connection profile (read-only catalog access). Supports PostgreSQL, MySQL, and ClickHouse profiles.",
 	}, schema.ListSchemas)
 
 	addTool(server, &sdkmcp.Tool{
 		Name:        "list_tables",
-		Description: "List tables in a schema or database for a named profile (default schema is public for PostgreSQL and the connection database for ClickHouse).",
+		Description: "List tables in a schema or database for a named profile (default schema is public for PostgreSQL and the connection database for MySQL/ClickHouse).",
 	}, schema.ListTables)
 
 	addTool(server, &sdkmcp.Tool{
