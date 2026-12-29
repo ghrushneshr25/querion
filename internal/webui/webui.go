@@ -369,6 +369,43 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 type addRequest struct {
 	ExpectedRevision string         `json:"expected_revision"`
 	Profile          config.Profile `json:"profile"`
+	CloneFrom        string         `json:"clone_from,omitempty"`
+}
+
+var errCloneSourceNotFound = errors.New("clone source connection not found")
+
+func (s *Server) copyCloneSecrets(dst *config.Profile, sourceID string) error {
+	sourceID = strings.TrimSpace(sourceID)
+	if sourceID == "" || dst == nil {
+		return nil
+	}
+	snap, err := s.store.Load()
+	if err != nil {
+		return err
+	}
+	src, ok := findProfile(snap.Config, sourceID, "")
+	if !ok {
+		return errCloneSourceNotFound
+	}
+	// Copy stored inline secrets only when the clone stays on the same engine
+	// and credential provider; explicitly entered secrets always win.
+	if !strings.EqualFold(dst.EngineName(), src.EngineName()) || dst.Credentials.Provider != src.Credentials.Provider {
+		return nil
+	}
+	if dst.Credentials.Password == "" && src.Credentials.Password != "" {
+		dst.Credentials.Password = src.Credentials.Password
+	}
+	if dst.Credentials.APIKey == "" && src.Credentials.APIKey != "" {
+		dst.Credentials.APIKey = src.Credentials.APIKey
+	}
+	return nil
+}
+
+func cloneErrorStatus(err error) int {
+	if errors.Is(err, errCloneSourceNotFound) {
+		return http.StatusNotFound
+	}
+	return http.StatusInternalServerError
 }
 
 func (s *Server) handleAdd(w http.ResponseWriter, r *http.Request) {
@@ -384,6 +421,17 @@ func (s *Server) handleAdd(w http.ResponseWriter, r *http.Request) {
 	if req.Profile.ID != "" {
 		writeError(w, http.StatusBadRequest, "connection id is assigned by the store")
 		return
+	}
+	if req.CloneFrom != "" {
+		if err := s.copyCloneSecrets(&req.Profile, req.CloneFrom); err != nil {
+			status := cloneErrorStatus(err)
+			if status == http.StatusNotFound {
+				writeError(w, status, err.Error())
+			} else {
+				writeError(w, status, "store unavailable")
+			}
+			return
+		}
 	}
 	snap, err := s.store.Save(store.Update{
 		ExpectedRevision: req.ExpectedRevision,
@@ -532,6 +580,7 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 type testRequest struct {
 	Profile   *config.Profile `json:"profile"`
 	ProfileID string          `json:"profile_id"`
+	CloneFrom string          `json:"clone_from,omitempty"`
 }
 
 func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
@@ -572,6 +621,17 @@ func (s *Server) handleTest(w http.ResponseWriter, r *http.Request) {
 			if current, ok := findProfile(snap.Config, p.ID, p.Name); ok {
 				p.Credentials.APIKey = current.Credentials.APIKey
 			}
+		}
+	}
+	if req.Profile != nil && req.CloneFrom != "" {
+		if err := s.copyCloneSecrets(&p, req.CloneFrom); err != nil {
+			status := cloneErrorStatus(err)
+			if status == http.StatusNotFound {
+				writeError(w, status, err.Error())
+			} else {
+				writeError(w, status, "store unavailable")
+			}
+			return
 		}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 180*time.Second)

@@ -97,6 +97,74 @@ func request(t *testing.T, client *http.Client, method, url string, body any) (i
 	return resp.StatusCode, out
 }
 
+func TestWebUICloneConnectionCopiesStoredSecret(t *testing.T) {
+	st := testStore(t)
+	srv, err := New(st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts, client, _ := login(t, srv)
+	defer ts.Close()
+
+	status, state := request(t, client, http.MethodGet, ts.URL+"/api/state", nil)
+	if status != http.StatusOK {
+		t.Fatalf("state status = %d", status)
+	}
+	revision := state["store"].(map[string]any)["revision"].(string)
+	source := state["profiles"].([]any)[0].(map[string]any)["profile"].(map[string]any)
+	sourceID := source["id"].(string)
+	if password, ok := source["credentials"].(map[string]any)["password"]; ok && password != "" {
+		t.Fatal("state exposed source inline password")
+	}
+
+	status, out := request(t, client, http.MethodPost, ts.URL+"/api/connections", map[string]any{
+		"expected_revision": revision,
+		"clone_from":        sourceID,
+		"profile": config.Profile{
+			Name: "local-copy",
+			Connection: config.Connection{
+				Host: "127.0.0.1", Port: 5432, Database: "app", User: "u", SSLMode: "disable",
+			},
+			Credentials: config.Credentials{Provider: "inline"},
+			MaxRows:     1000,
+		},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("clone create status = %d: %v", status, out)
+	}
+	snap, err := st.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cloned, ok := snap.Config.ProfileByName("local-copy")
+	if !ok {
+		t.Fatal("cloned profile missing")
+	}
+	if cloned.Credentials.Password != "secret" {
+		t.Fatalf("cloned password = %q, want source secret", cloned.Credentials.Password)
+	}
+	if cloned.ID == "" || cloned.ID == sourceID {
+		t.Fatalf("cloned id = %q (source %q)", cloned.ID, sourceID)
+	}
+
+	// A missing clone source is rejected before creating the profile.
+	status, _ = request(t, client, http.MethodPost, ts.URL+"/api/connections", map[string]any{
+		"expected_revision": snap.Revision,
+		"clone_from":        "missing-source",
+		"profile": config.Profile{
+			Name: "will-not-exist",
+			Connection: config.Connection{
+				Host: "127.0.0.1", Port: 5432, Database: "app", User: "u", SSLMode: "disable",
+			},
+			Credentials: config.Credentials{Provider: "inline"},
+			MaxRows:     1000,
+		},
+	})
+	if status != http.StatusNotFound {
+		t.Fatalf("missing clone source status = %d, want 404", status)
+	}
+}
+
 func TestWebUIStateAndCRUD(t *testing.T) {
 	st := testStore(t)
 	srv, err := New(st, nil)
