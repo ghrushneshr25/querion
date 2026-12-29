@@ -136,6 +136,18 @@ export default function ConnectionCard({
         >
           Edit
         </Link>
+        <Link
+          className={`button small${canManage ? "" : " disabled-link"}`}
+          to={
+            canManage
+              ? `/connections/new?clone=${profile.id}`
+              : `/connections/${profile.id}`
+          }
+          aria-disabled={!canManage}
+          title={disabledTitle}
+        >
+          Clone
+        </Link>
         <button
           className="button small"
           type="button"

@@ -136,9 +136,17 @@ export default function ConnectionDetailPage() {
             Back
           </Link>
           {canEdit ? (
-            <Link className="button" to={`/connections/${connectionId}/edit`}>
-              Edit
-            </Link>
+            <>
+              <Link className="button" to={`/connections/${connectionId}/edit`}>
+                Edit
+              </Link>
+              <Link
+                className="button"
+                to={`/connections/new?clone=${connectionId}`}
+              >
+                Clone
+              </Link>
+            </>
           ) : (
             <button className="button" type="button" disabled title={disabledTitle}>
               Edit

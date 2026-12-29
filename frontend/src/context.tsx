@@ -37,9 +37,10 @@ interface AppContextValue {
     profile: Profile,
     profileId?: string,
     expectedRevision?: string,
+    cloneFrom?: string,
   ) => Promise<SavedResponse>;
   remove: (profileId: string) => Promise<SavedResponse>;
-  testDraft: (profile: Profile) => Promise<TestResult>;
+  testDraft: (profile: Profile, cloneFrom?: string) => Promise<TestResult>;
   testSaved: (profileId: string) => Promise<TestResult>;
   apply: () => Promise<ReloadApply>;
   notify: (message: string, kind?: Toast["kind"]) => void;
@@ -126,12 +127,18 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [profiles, setConnectionAccessMap]);
 
   const save = useCallback(
-    async (profile: Profile, profileId?: string, expectedRevision?: string) => {
+    async (
+      profile: Profile,
+      profileId?: string,
+      expectedRevision?: string,
+      cloneFrom?: string,
+    ) => {
       if (!state) throw new Error("State is not loaded.");
       const result = await api.saveProfile(
         profile,
         expectedRevision ?? state.store.revision,
         profileId,
+        cloneFrom,
       );
       await refresh();
       if (result.applied) {
@@ -160,9 +167,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     [notify, refresh, state],
   );
 
-  const testDraft = useCallback(async (profile: Profile) => {
-    return api.testDraft(profile);
-  }, []);
+  const testDraft = useCallback(
+    async (profile: Profile, cloneFrom?: string) => {
+      return api.testDraft(profile, cloneFrom);
+    },
+    [],
+  );
 
   const testSaved = useCallback(async (profileId: string) => {
     return api.testSaved(profileId);

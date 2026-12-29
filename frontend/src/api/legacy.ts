@@ -13,8 +13,14 @@ export function getState(): Promise<StateResponse> {
   return apiGet<StateResponse>("/api/state");
 }
 
-export function testDraft(profile: Profile): Promise<TestResult> {
-  return apiPost<TestResult>("/api/test", { profile });
+export function testDraft(
+  profile: Profile,
+  cloneFrom?: string,
+): Promise<TestResult> {
+  return apiPost<TestResult>(
+    "/api/test",
+    cloneFrom ? { profile, clone_from: cloneFrom } : { profile },
+  );
 }
 
 export function testSaved(profileId: string): Promise<TestResult> {
@@ -25,6 +31,7 @@ export function saveProfile(
   profile: Profile,
   expectedRevision: string,
   profileId?: string,
+  cloneFrom?: string,
 ): Promise<SavedResponse> {
   if (profileId) {
     return apiPost<SavedResponse>("/api/connections/update", {
@@ -36,6 +43,7 @@ export function saveProfile(
   return apiPost<SavedResponse>("/api/connections", {
     expected_revision: expectedRevision,
     profile,
+    ...(cloneFrom ? { clone_from: cloneFrom } : {}),
   });
 }
 

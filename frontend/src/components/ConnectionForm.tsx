@@ -306,12 +306,20 @@ function DynamicField({
   }
 }
 
-export default function ConnectionForm({ existing }: { existing?: ProfileEntry }) {
+export default function ConnectionForm({
+  existing,
+  cloneFrom,
+}: {
+  existing?: ProfileEntry;
+  cloneFrom?: ProfileEntry;
+}) {
   const { save, testDraft, notify, state } = useApp();
   const { isPersonal } = useAuth();
   const navigate = useNavigate();
   const activeRef = useRef(true);
   const existingRef = useRef(existing);
+  const cloneRef = useRef(cloneFrom);
+  cloneRef.current = cloneFrom;
   const baselineRevision = useRef(state?.store.revision ?? "");
   const [catalog, setCatalog] = useState<IntegrationDefinition[]>([]);
   const [awsProfileNames, setAwsProfileNames] = useState<string[]>([]);
@@ -352,13 +360,19 @@ export default function ConnectionForm({ existing }: { existing?: ProfileEntry }
       if (candidates.length === 0) {
         throw new Error("No connection integrations are registered on this daemon.");
       }
-      const entry = existingRef.current;
+      const entry = existingRef.current ?? cloneRef.current;
       const existingEngine = (entry?.profile.connection.engine || "postgres").toLowerCase();
       const selected =
         candidates.find((item) => item.id === existingEngine) ??
         candidates.find((item) => item.id === "postgres") ??
         candidates[0];
-      const initialProfile = mergeProfileWithDefaults(selected, entry?.profile);
+      let initialProfile = mergeProfileWithDefaults(selected, entry?.profile);
+      if (!existingRef.current && cloneRef.current) {
+        const root = initialProfile as unknown as Record<string, unknown>;
+        delete root.id;
+        setPath(root, "name", `${cloneRef.current.profile.name}-copy`);
+        initialProfile = root as unknown as Profile;
+      }
       setCatalog(candidates);
       setIntegrationId(selected.id);
       setProfile(initialProfile);
@@ -395,7 +409,9 @@ export default function ConnectionForm({ existing }: { existing?: ProfileEntry }
   }, [loadAWSProfiles]);
 
   const integration = catalog.find((item) => item.id === integrationId);
-  const hasStoredSecret = Boolean(existingRef.current?.has_inline_secret);
+  const sourceEntry = existingRef.current ?? cloneRef.current;
+  const hasStoredSecret = Boolean(sourceEntry?.has_inline_secret);
+  const cloneSourceID = existingRef.current ? undefined : cloneRef.current?.profile.id;
 
   function changeIntegration(nextId: string) {
     const next = catalog.find((item) => item.id === nextId);
@@ -458,7 +474,7 @@ export default function ConnectionForm({ existing }: { existing?: ProfileEntry }
     setBusy("test");
     setMessage({ kind: "info", text: "Testing connection through the daemon…" });
     try {
-      const result = await testDraft(candidate);
+      const result = await testDraft(candidate, cloneSourceID);
       if (!activeRef.current) return;
       if (result.ok) {
         setMessage({
@@ -500,7 +516,7 @@ export default function ConnectionForm({ existing }: { existing?: ProfileEntry }
     try {
       if (testBeforeSave) {
         setMessage({ kind: "info", text: "Testing before save…" });
-        const result = await testDraft(candidate);
+        const result = await testDraft(candidate, cloneSourceID);
         if (!activeRef.current) return;
         if (!result.ok) {
           setMessage({
@@ -515,6 +531,7 @@ export default function ConnectionForm({ existing }: { existing?: ProfileEntry }
         candidate,
         existingRef.current?.profile.id,
         baselineRevision.current || undefined,
+        cloneSourceID,
       );
       if (!activeRef.current) return;
       if (existingRef.current?.profile.id) {
@@ -582,7 +599,13 @@ export default function ConnectionForm({ existing }: { existing?: ProfileEntry }
     <form className="editor" noValidate onSubmit={(event) => void onSubmit(event)}>
       <div className="editor-head">
         <div>
-          <h2>{existing ? `Edit ${existing.profile.name}` : "New connection"}</h2>
+          <h2>
+            {existing
+              ? `Edit ${existing.profile.name}`
+              : cloneFrom
+                ? `Clone ${cloneFrom.profile.name}`
+                : "New connection"}
+          </h2>
           <p>
             Fields are provided by the daemon integration catalog. The daemon
             validates the draft before the store is changed. Writes remain
@@ -701,7 +724,13 @@ export default function ConnectionForm({ existing }: { existing?: ProfileEntry }
             {busy === "test" ? "Testing…" : "Test connection"}
           </button>
           <button className="button primary" type="submit" disabled={busy !== null}>
-            {busy === "save" ? "Saving…" : existing ? "Save changes" : "Create connection"}
+            {busy === "save"
+              ? "Saving…"
+              : existing
+                ? "Save changes"
+                : cloneFrom
+                  ? "Create clone"
+                  : "Create connection"}
           </button>
         </div>
       </div>
