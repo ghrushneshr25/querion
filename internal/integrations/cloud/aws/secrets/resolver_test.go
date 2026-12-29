@@ -6,8 +6,8 @@ import (
 
 	"github.com/ghrushneshr25/querion/internal/config"
 
-	_ "github.com/ghrushneshr25/querion/internal/integrations/cloud/aws/secretsmanager"
-	_ "github.com/ghrushneshr25/querion/internal/integrations/database/auth/password"
+	_ "github.com/ghrushneshr25/querion/internal/integrations/auth/aws_secrets_manager"
+	_ "github.com/ghrushneshr25/querion/internal/integrations/auth/password"
 )
 
 type fakeSM struct {

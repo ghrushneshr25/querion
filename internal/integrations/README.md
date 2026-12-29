@@ -9,29 +9,33 @@ authorization engines, capability catalogs, or error models.
 
 ```text
 internal/integrations/
-├── database/
+├── database/                  # SQL database engines only
 │   ├── postgres/              # PostgreSQL driver, dialect, policy, integration metadata
 │   │   └── policy/            # SQL classification and read/write/DDL policy
 │   ├── mysql/                 # MySQL driver, dialect, policy, integration metadata
 │   │   └── policy/            # MySQL SQL classification and read/write/DDL policy
-│   ├── clickhouse/            # ClickHouse native driver, dialect, policy, integration metadata
-│   │   └── policy/            # ClickHouse SQL classification and read/write/DDL policy
-│   ├── auth/password/         # Inline/environment password authentication plugin
-│   └── transport/direct/      # Direct TCP transport plugin
+│   └── clickhouse/            # ClickHouse native driver, dialect, policy, integration metadata
+│       └── policy/            # ClickHouse SQL classification and read/write/DDL policy
 ├── search/
 │   └── opensearch/            # OpenSearch client, manager, operation registry, audit/auth bridge
 │       ├── config/            # OpenSearch-specific typed settings + validation
 │       └── manifest/          # Registry/capability registration without store dependencies
+├── auth/                      # Credential/authentication strategy plugins
+│   ├── password/              # Inline/environment password authentication plugin
+│   ├── aws_iam/               # RDS IAM authentication plugin
+│   └── aws_secrets_manager/   # AWS Secrets Manager credential plugin
+├── transport/                 # Connection transport plugins
+│   ├── direct/                # Direct TCP transport plugin
+│   └── aws_ssm/               # SSM transport/tunnel plugin
 └── cloud/
-    └── aws/                   # AWS integration metadata
-        ├── iam/               # RDS IAM authentication plugin
-        ├── secretsmanager/    # AWS Secrets Manager credential plugin
+    └── aws/                   # Shared AWS integration metadata and helpers
+        ├── aws.go             # AWS capability/integration metadata
+        ├── profiles/          # AWS shared profile reader/fingerprint/watcher
         ├── secrets/           # Secrets resolver/contracts
         ├── awssm/             # AWS Secrets Manager SDK client
         ├── secretjson/        # Secret payload parser helper
         ├── ssm/               # SSM port-forward process/runtime
-        ├── ssmparams/         # SSM parameter helpers
-        └── ssmtransport/      # SSM transport/tunnel plugin
+        └── ssmparams/         # SSM parameter helpers
 ```
 
 No `internal/integrations/common/` directory exists; all shared infrastructure
@@ -44,9 +48,12 @@ is outside `internal/integrations` in `internal/common`.
 | PostgreSQL | Database | `database/postgres`, `database/postgres/policy` | contracts/BaseProvider, models, capabilities, config, errors, registry | Common audit schema (via platform/tools SQL execution ledger) | Common evaluator via platform adapter + SQL dialect policy | Medium |
 | MySQL | Database | `database/mysql`, `database/mysql/policy` | contracts/BaseProvider, models, capabilities, config, errors, registry | Common audit schema (via platform/tools SQL execution ledger) | Common evaluator via platform adapter + SQL dialect policy | Medium |
 | ClickHouse | Database | `database/clickhouse`, `database/clickhouse/policy` | contracts/BaseProvider, models, capabilities, config, errors, registry | Common audit schema (via platform/tools SQL execution ledger) | Common evaluator via platform adapter + SQL dialect policy | Medium |
-| Inline/password auth | Database auth plugin | `database/auth/password` | common errors, registry | N/A (auth material only) | Connection authorization enforced by platform/tools | Low |
-| Direct transport | Database transport plugin | `database/transport/direct` | common registry | N/A | N/A | Low |
-| AWS IAM / Secrets Manager / SSM | Cloud | `cloud/aws/iam`, `cloud/aws/secretsmanager`, `cloud/aws/secrets`, `cloud/aws/awssm`, `cloud/aws/ssm*` | common errors/registry; AWS SDK | N/A (credentials/transport; operations audited by consuming integration) | Authorization enforced by consuming integration/platform | Medium |
+| Inline/password auth | Database auth plugin | `auth/password` | common errors, registry | N/A (auth material only) | Connection authorization enforced by platform/tools | Low |
+| AWS IAM auth | Database auth plugin | `auth/aws_iam` | common errors/registry; AWS SDK | N/A (auth material only) | Connection authorization enforced by platform/tools | Medium |
+| AWS Secrets Manager | Database auth plugin | `auth/aws_secrets_manager`, `cloud/aws/secretjson` | common errors/registry; AWS SDK | N/A (credentials; operations audited by consuming integration) | Authorization enforced by consuming integration/platform | Medium |
+| Direct transport | Database transport plugin | `transport/direct` | common registry | N/A | N/A | Low |
+| AWS SSM transport | Database transport plugin | `transport/aws_ssm`, `cloud/aws/ssm`, `cloud/aws/ssmparams` | common errors/registry; AWS CLI | N/A (tunnel runtime; operations audited by consuming integration) | Authorization enforced by consuming integration/platform | Medium |
+| AWS shared helpers | Cloud | `cloud/aws/aws.go`, `cloud/aws/profiles`, `cloud/aws/secrets`, `cloud/aws/awssm`, `cloud/aws/secretjson` | common errors/registry; AWS SDK | N/A | N/A | Medium |
 | OpenSearch | Search | `search/opensearch`, `search/opensearch/config`, `search/opensearch/manifest` | contracts/BaseProvider, models, audit, authorization, capabilities, config, errors, registry | Common `audit.Event` via `audit.BuildEvent` + `audit.Persister` (`platform.App`/`MemoryPersister`) | Common evaluator via platform authorization + common access-mode read-only block; per-operation capability gating | High |
 
 All connection-capable providers (`postgres`, `mysql`, `clickhouse`, `opensearch`) and supporting

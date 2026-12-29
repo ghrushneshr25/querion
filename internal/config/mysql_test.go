@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/ghrushneshr25/querion/internal/config"
-	_ "github.com/ghrushneshr25/querion/internal/integrations/database/auth/password"
+	_ "github.com/ghrushneshr25/querion/internal/integrations/auth/password"
 	_ "github.com/ghrushneshr25/querion/internal/integrations/database/mysql"
 )
 
