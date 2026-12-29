@@ -16,7 +16,7 @@ ALTER TABLE audit_events
   ADD COLUMN IF NOT EXISTS action text,
   ADD COLUMN IF NOT EXISTS error_code text,
   ADD COLUMN IF NOT EXISTS error_message text,
-  ADD COLUMN IF NOT EXISTS authorization jsonb NOT NULL DEFAULT '{}'::jsonb,
+  ADD COLUMN IF NOT EXISTS "authorization" jsonb NOT NULL DEFAULT '{}'::jsonb,
   ADD COLUMN IF NOT EXISTS extended jsonb NOT NULL DEFAULT '{}'::jsonb;
 
 ALTER TABLE audit_events DROP CONSTRAINT IF EXISTS audit_events_status_check;
