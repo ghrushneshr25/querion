@@ -35,7 +35,7 @@ go build -o bin/querion ./cmd/querion
 
 The generated files under `internal/ui/dist` are committed so plain `go build` and `go test ./...` work without installing Node.js. Re-run the frontend build after changing anything in `frontend/`.
 
-The documented install path assumes the repository is `ghrushneshr25/querion`.
+The Go module path is `github.com/ghrushneshr25/querion`.
 
 ## Run end-to-end with Docker
 
